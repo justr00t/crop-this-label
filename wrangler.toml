@@ -1,6 +1,8 @@
 name = "crop-this-label"
 account_id = "53300457602716739de2b907f120a8c2"
 compatibility_date = "2025-01-01"
+workers_dev = false
+preview_urls = true
 
 routes = [
   { pattern = "cropthislabel.com", custom_domain = true },
