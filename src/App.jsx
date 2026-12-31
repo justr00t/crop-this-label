@@ -9,7 +9,8 @@ import {
   Download,
   Coffee,
   Sun,
-  Moon
+  Moon,
+  X
 } from 'lucide-react';
 import { BrandLogo } from './components/BrandLogo';
 import './App.css';
@@ -27,17 +28,53 @@ const WORKER_CODE = `
 
   const TARGET_SIZE = 640;
   let session = null;
+  let sessionPromise = null;
+
+  async function initSession(modelBuffer) {
+    if (session) return session;
+    if (!sessionPromise) {
+      if (!modelBuffer) {
+        throw new Error("AI session not initialized.");
+      }
+      const modelUint8 = new Uint8Array(modelBuffer);
+      sessionPromise = ort.InferenceSession.create(modelUint8, {
+        executionProviders: ['wasm'],
+        graphOptimizationLevel: 'all'
+      })
+        .then((created) => {
+          session = created;
+          return created;
+        })
+        .catch((err) => {
+          sessionPromise = null;
+          throw err;
+        });
+    }
+    return sessionPromise;
+  }
 
   self.onmessage = async function(e) {
-    const { imageData, width, height, modelBuffer, pageIndex } = e.data;
+    const { type, requestId, imageData, width, height, modelBuffer, pageIndex } = e.data;
+
+    if (type === 'init') {
+      try {
+        await initSession(modelBuffer);
+        self.postMessage({ type: 'init-success', requestId });
+      } catch (error) {
+        self.postMessage({
+          type: 'init-error',
+          requestId,
+          message: error?.message || "Model Initialization Error"
+        });
+      }
+      return;
+    }
 
     try {
       if (!session && modelBuffer) {
-        const modelUint8 = new Uint8Array(modelBuffer);
-        session = await ort.InferenceSession.create(modelUint8, {
-          executionProviders: ['wasm'],
-          graphOptimizationLevel: 'all'
-        });
+        await initSession(modelBuffer);
+      } else if (sessionPromise) {
+        await sessionPromise;
       }
 
       if (!session) throw new Error("AI session not initialized.");
@@ -51,9 +88,14 @@ const WORKER_CODE = `
       const candidates = getTopDetections(output, xRatio, yRatio, width, height);
       tensor.dispose();
 
-      self.postMessage({ type: 'success', payload: { candidates, pageIndex } });
+      self.postMessage({ type: 'success', requestId, payload: { candidates, pageIndex } });
     } catch (error) {
-      self.postMessage({ type: 'error', message: error?.message || "Detection Error", pageIndex });
+      self.postMessage({
+        type: 'error',
+        requestId,
+        message: error?.message || "Detection Error",
+        pageIndex
+      });
     }
   };
 
@@ -142,6 +184,109 @@ const CONFIG = {
   TARGET_HEIGHT: 1800
 };
 
+const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
+const ALLOWED_MIME_TYPES = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp'
+]);
+const ALLOWED_EXTENSIONS = new Set(['.pdf', '.png', '.jpg', '.jpeg', '.webp']);
+const MAX_PDF_PAGES = 20;
+const PDF_RENDER_SCALE = 4.0;
+const MAX_CANVAS_EDGE = 4096;
+const MAX_CANVAS_PIXELS = 16 * 1024 * 1024; // 16 MP
+
+const DEFAULT_ERROR_MESSAGE = {
+  title: 'No shipping label found',
+  detail:
+    'Please check that you uploaded a valid shipping label PDF or screenshot and try again.'
+};
+
+function getFileExtension(fileName) {
+  const lower = (fileName || '').toLowerCase();
+  const dotIdx = lower.lastIndexOf('.');
+  return dotIdx >= 0 ? lower.slice(dotIdx) : '';
+}
+
+function validateUploadedFile(file) {
+  if (!file) {
+    return {
+      ok: false,
+      title: 'No file selected',
+      detail: 'Please select a shipping label PDF, PNG, JPG, or WEBP file.'
+    };
+  }
+
+  if (file.size === 0) {
+    return {
+      ok: false,
+      title: 'Empty file',
+      detail: 'The selected file is empty. Please upload a valid shipping label PDF or image.'
+    };
+  }
+
+  if (file.size > MAX_FILE_SIZE_BYTES) {
+    const maxMb = Math.round(MAX_FILE_SIZE_BYTES / (1024 * 1024));
+    return {
+      ok: false,
+      title: 'File too large',
+      detail: `Files must be ${maxMb} MB or smaller. Please compress or split the document and try again.`
+    };
+  }
+
+  const mime = (file.type || '').toLowerCase();
+  const ext = getFileExtension(file.name);
+
+  if (mime) {
+    if (!ALLOWED_MIME_TYPES.has(mime)) {
+      return {
+        ok: false,
+        title: 'Unsupported file type',
+        detail: 'Please upload a PDF, PNG, JPG, or WEBP shipping label.'
+      };
+    }
+    return { ok: true, isPdf: mime === 'application/pdf' };
+  }
+
+  if (!ALLOWED_EXTENSIONS.has(ext)) {
+    return {
+      ok: false,
+      title: 'Unsupported file type',
+      detail: 'Please upload a PDF, PNG, JPG, or WEBP shipping label.'
+    };
+  }
+
+  return { ok: true, isPdf: ext === '.pdf' };
+}
+
+function computeBoundedDimensions(width, height) {
+  if (!width || !height) {
+    return { width: 0, height: 0, scale: 0 };
+  }
+  const edgeScale = Math.min(1, MAX_CANVAS_EDGE / width, MAX_CANVAS_EDGE / height);
+  const pixelScale = Math.min(1, Math.sqrt(MAX_CANVAS_PIXELS / (width * height)));
+  const scale = Math.min(edgeScale, pixelScale);
+  return {
+    width: Math.max(1, Math.floor(width * scale)),
+    height: Math.max(1, Math.floor(height * scale)),
+    scale
+  };
+}
+
+function computeBoundedPdfScale(baseWidth, baseHeight, desiredScale = PDF_RENDER_SCALE) {
+  if (!baseWidth || !baseHeight) return 1.0;
+  const maxEdgeScale = Math.min(MAX_CANVAS_EDGE / baseWidth, MAX_CANVAS_EDGE / baseHeight);
+  const maxPixelScale = Math.sqrt(MAX_CANVAS_PIXELS / (baseWidth * baseHeight));
+  return Math.max(0.1, Math.min(desiredScale, maxEdgeScale, maxPixelScale));
+}
+
+function createAbortError() {
+  const err = new Error('Processing cancelled');
+  err.name = 'AbortError';
+  return err;
+}
+
 const MODEL_URL = '/label-model.onnx';
 const COFFEE_URL = 'https://buymeacoffee.com/cropthislabel';
 
@@ -154,13 +299,18 @@ function App() {
   const [sourceFileName, setSourceFileName] = useState('Waiting for file');
   const [originalImage, setOriginalImage] = useState(null);
   const [processedImage, setProcessedImage] = useState(null);
-  const [modelBuffer, setModelBuffer] = useState(null);
   const [allDetections, setAllDetections] = useState([]);
   const [detectionIndex, setDetectionIndex] = useState(0);
   const [rotationDeg, setRotationDeg] = useState(0);
   const [scanningProgress, setScanningProgress] = useState({ current: 0, total: 0 });
+  const [errorMessage, setErrorMessage] = useState(null);
 
   const workerRef = useRef(null);
+  const modelBufferRef = useRef(null);
+  const workerInitializedRef = useRef(false);
+  const pendingWorkerRequestRef = useRef(null);
+  const requestIdCounterRef = useRef(0);
+  const activeRunIdRef = useRef(0);
   const fileInputRef = useRef(null);
   const processedCanvasRef = useRef(null);
   const pageImagesRef = useRef([]);
@@ -174,16 +324,71 @@ function App() {
     setTheme(next);
     document.documentElement.setAttribute('data-theme', next);
   };
+
+  const spawnWorker = useCallback(() => {
+    if (workerRef.current) {
+      workerRef.current.terminate();
+      workerRef.current = null;
+    }
+    workerInitializedRef.current = false;
+
+    const blob = new Blob([WORKER_CODE], { type: 'application/javascript' });
+    const workerUrl = URL.createObjectURL(blob);
+    const worker = new Worker(workerUrl);
+    URL.revokeObjectURL(workerUrl);
+
+    worker.onmessage = (e) => {
+      const { type, requestId, payload, message } = e.data || {};
+      if (type === 'init-success' || type === 'init-error') {
+        return;
+      }
+
+      const pending = pendingWorkerRequestRef.current;
+      if (!pending || (requestId !== undefined && pending.requestId !== requestId)) {
+        return;
+      }
+
+      pendingWorkerRequestRef.current = null;
+      if (type === 'success') {
+        pending.resolve(payload);
+      } else {
+        pending.reject(new Error(message || 'Detection Error'));
+      }
+    };
+
+    worker.onerror = () => {
+      const pending = pendingWorkerRequestRef.current;
+      if (pending) {
+        pendingWorkerRequestRef.current = null;
+        pending.reject(new Error('Label detection worker encountered an error.'));
+      }
+    };
+
+    workerRef.current = worker;
+
+    if (modelBufferRef.current) {
+      worker.postMessage({
+        type: 'init',
+        modelBuffer: modelBufferRef.current
+      });
+      workerInitializedRef.current = true;
+    }
+
+    return worker;
+  }, []);
+
   const applyCrop = useCallback((detection, index = 0) => {
     if (!detection) return;
     const { boundingBox, pageSrc } = detection;
     const [x, y, w, h] = boundingBox;
+    const runId = activeRunIdRef.current;
     setDetectionIndex(index);
     setOriginalImage(pageSrc);
     setRotationDeg(0);
 
     const img = new Image();
     img.onload = () => {
+      if (activeRunIdRef.current !== runId) return;
       const canvas = processedCanvasRef.current;
       if (!canvas) return;
       const ctx = canvas.getContext('2d');
@@ -212,7 +417,16 @@ function App() {
       }
       ctx.restore();
       setProcessedImage(canvas.toDataURL('image/png'));
+      setErrorMessage(null);
       setStatus('success');
+    };
+    img.onerror = () => {
+      if (activeRunIdRef.current !== runId) return;
+      setErrorMessage({
+        title: 'Unable to render cropped label',
+        detail: 'The source page image could not be decoded. Please try uploading the file again.'
+      });
+      setStatus('error');
     };
     img.src = pageSrc;
   }, []);
@@ -222,6 +436,7 @@ function App() {
       (a, b) => b.confidence - a.confidence
     );
     if (sorted.length === 0) {
+      setErrorMessage(DEFAULT_ERROR_MESSAGE);
       setStatus('error');
       return;
     }
@@ -231,51 +446,23 @@ function App() {
 
   useEffect(() => {
     document.title = 'Crop This Label — 4×6 Thermal Label Cropper';
+    let cancelled = false;
 
     const initEnvironment = async () => {
       try {
         const response = await fetch(MODEL_URL);
         if (response.ok) {
           const buffer = await response.arrayBuffer();
-          setModelBuffer(buffer);
+          if (!cancelled) {
+            modelBufferRef.current = buffer;
+          }
         }
       } catch {
         console.warn('AI Model fetch failed. Ensure label-model.onnx is in public/.');
       }
 
-      const blob = new Blob([WORKER_CODE], { type: 'application/javascript' });
-      workerRef.current = new Worker(URL.createObjectURL(blob));
-
-      workerRef.current.onmessage = (e) => {
-        const { type, payload } = e.data;
-        if (type === 'success') {
-          const { candidates, pageIndex } = payload;
-          const totalPages = pageImagesRef.current.length || 1;
-          const pageCandidates = candidates.map((c) => ({
-            ...c,
-            pageNum: pageIndex + 1,
-            pageTotal: totalPages,
-            pageSrc: pageImagesRef.current[pageIndex]
-          }));
-          resultsAccumulator.current = [
-            ...resultsAccumulator.current,
-            ...pageCandidates
-          ];
-          pagesFinished.current += 1;
-          setScanningProgress((prev) => ({
-            ...prev,
-            current: pagesFinished.current
-          }));
-          if (pagesFinished.current === pageImagesRef.current.length) {
-            finalizeDetections();
-          }
-        } else if (type === 'error') {
-          pagesFinished.current += 1;
-          if (pagesFinished.current === pageImagesRef.current.length) {
-            finalizeDetections();
-          }
-        }
-      };
+      if (cancelled) return;
+      spawnWorker();
 
       if (!getPdfLib()) {
         const pdfScript = document.createElement('script');
@@ -286,6 +473,13 @@ function App() {
           if (lib) {
             lib.GlobalWorkerOptions.workerSrc =
               'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+          }
+          if (!cancelled) {
+            setStatus((prev) => (prev === 'loading' ? 'ready' : prev));
+          }
+        };
+        pdfScript.onerror = () => {
+          if (!cancelled) {
             setStatus((prev) => (prev === 'loading' ? 'ready' : prev));
           }
         };
@@ -296,17 +490,25 @@ function App() {
     };
 
     initEnvironment();
-    return () => workerRef.current?.terminate();
-  }, [finalizeDetections]);
+    return () => {
+      cancelled = true;
+      if (pendingWorkerRequestRef.current) {
+        pendingWorkerRequestRef.current.reject(createAbortError());
+        pendingWorkerRequestRef.current = null;
+      }
+      workerRef.current?.terminate();
+      workerRef.current = null;
+    };
+  }, [spawnWorker]);
 
-  const reset = useCallback(() => {
+  const clearWorkingState = useCallback(() => {
     setOriginalImage(null);
     setProcessedImage(null);
     setAllDetections([]);
     setDetectionIndex(0);
     setRotationDeg(0);
-    setSourceFileName('Waiting for file');
-    setStatus('ready');
+    setScanningProgress({ current: 0, total: 0 });
+    setErrorMessage(null);
     pageImagesRef.current = [];
     resultsAccumulator.current = [];
     pagesFinished.current = 0;
@@ -315,82 +517,312 @@ function App() {
     }
   }, []);
 
-  const dispatchToWorker = useCallback(
-    (imageSrc, pageIndex) => {
-      const img = new Image();
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        canvas.width = img.width;
-        canvas.height = img.height;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, 0, 0);
-        const imageData = ctx.getImageData(0, 0, img.width, img.height);
-        workerRef.current.postMessage({
-          imageData: imageData.data,
-          width: img.width,
-          height: img.height,
-          modelBuffer: modelBuffer,
-          pageIndex: pageIndex
+  const reset = useCallback(() => {
+    clearWorkingState();
+    setSourceFileName('Waiting for file');
+    setStatus('ready');
+  }, [clearWorkingState]);
+
+  const handleCancelProcessing = useCallback(() => {
+    activeRunIdRef.current += 1;
+    if (pendingWorkerRequestRef.current) {
+      pendingWorkerRequestRef.current.reject(createAbortError());
+      pendingWorkerRequestRef.current = null;
+    }
+    spawnWorker();
+    reset();
+  }, [spawnWorker, reset]);
+
+  const sendImageDataToWorker = useCallback(
+    (imageData, width, height, pageIndex, runId) => {
+      if (activeRunIdRef.current !== runId) {
+        return Promise.reject(createAbortError());
+      }
+
+      const worker = workerRef.current || spawnWorker();
+      if (!workerInitializedRef.current && modelBufferRef.current) {
+        worker.postMessage({
+          type: 'init',
+          modelBuffer: modelBufferRef.current
         });
-      };
-      img.src = imageSrc;
+        workerInitializedRef.current = true;
+      }
+
+      const requestId = ++requestIdCounterRef.current;
+
+      return new Promise((resolve, reject) => {
+        pendingWorkerRequestRef.current = { requestId, resolve, reject };
+        worker.postMessage(
+          {
+            type: 'infer',
+            requestId,
+            imageData: imageData.data,
+            width,
+            height,
+            pageIndex
+          },
+          [imageData.data.buffer]
+        );
+      });
     },
-    [modelBuffer]
+    [spawnWorker]
   );
 
+  const dispatchToWorker = useCallback(
+    (imageSrc, pageIndex, runId) =>
+      new Promise((resolve, reject) => {
+        if (activeRunIdRef.current !== runId) {
+          reject(createAbortError());
+          return;
+        }
+
+        const img = new Image();
+        img.onload = () => {
+          if (activeRunIdRef.current !== runId) {
+            reject(createAbortError());
+            return;
+          }
+
+          const srcWidth = img.naturalWidth || img.width;
+          const srcHeight = img.naturalHeight || img.height;
+          const bounded = computeBoundedDimensions(srcWidth, srcHeight);
+          if (!bounded.width || !bounded.height) {
+            reject(new Error('Image has invalid dimensions.'));
+            return;
+          }
+
+          const canvas = document.createElement('canvas');
+          let imageData;
+          let effectivePageSrc = imageSrc;
+          try {
+            canvas.width = bounded.width;
+            canvas.height = bounded.height;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) {
+              throw new Error('Could not acquire 2D canvas context.');
+            }
+            ctx.drawImage(img, 0, 0, bounded.width, bounded.height);
+            imageData = ctx.getImageData(0, 0, bounded.width, bounded.height);
+            if (bounded.scale < 1) {
+              effectivePageSrc = canvas.toDataURL('image/png');
+              pageImagesRef.current[pageIndex] = effectivePageSrc;
+              if (pageIndex === 0) {
+                setOriginalImage(effectivePageSrc);
+              }
+            }
+          } catch (err) {
+            reject(err);
+            return;
+          } finally {
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+
+          sendImageDataToWorker(
+            imageData,
+            bounded.width,
+            bounded.height,
+            pageIndex,
+            runId
+          )
+            .then(resolve)
+            .catch(reject);
+        };
+        img.onerror = () => {
+          reject(new Error('Unable to decode the uploaded image.'));
+        };
+        img.src = imageSrc;
+      }),
+    [sendImageDataToWorker]
+  );
+
+  const recordPageResult = useCallback((payload, totalPages, pageIndex) => {
+    const candidates = payload?.candidates || [];
+    const pageCandidates = candidates.map((c) => ({
+      ...c,
+      pageNum: pageIndex + 1,
+      pageTotal: totalPages,
+      pageSrc: pageImagesRef.current[pageIndex]
+    }));
+    resultsAccumulator.current = [
+      ...resultsAccumulator.current,
+      ...pageCandidates
+    ];
+    pagesFinished.current += 1;
+    setScanningProgress({
+      current: pagesFinished.current,
+      total: totalPages
+    });
+  }, []);
+
   const processPdf = useCallback(
-    async (file) => {
+    async (file, runId) => {
       const lib = getPdfLib();
-      const arrayBuffer = await file.arrayBuffer();
-      const pdf = await lib.getDocument(arrayBuffer).promise;
-      const numPages = pdf.numPages;
-      setScanningProgress({ current: 0, total: numPages });
-      const pages = [];
-      for (let i = 1; i <= numPages; i++) {
-        const page = await pdf.getPage(i);
-        const viewport = page.getViewport({ scale: 4.0 });
-        const canvas = document.createElement('canvas');
-        const context = canvas.getContext('2d');
-        canvas.height = viewport.height;
-        canvas.width = viewport.width;
-        context.fillStyle = 'white';
-        context.fillRect(0, 0, canvas.width, canvas.height);
-        await page.render({ canvasContext: context, viewport: viewport }).promise;
-        pages.push(canvas.toDataURL('image/png'));
+      if (!lib) {
+        throw new Error('PDF processing engine is unavailable. Please refresh and try again.');
       }
-      pageImagesRef.current = pages;
-      pages.forEach((src, idx) => dispatchToWorker(src, idx));
+
+      const arrayBuffer = await file.arrayBuffer();
+      if (activeRunIdRef.current !== runId) throw createAbortError();
+
+      const pdf = await lib.getDocument(arrayBuffer).promise;
+      try {
+        if (activeRunIdRef.current !== runId) throw createAbortError();
+
+        const totalPages = Math.min(pdf.numPages || 0, MAX_PDF_PAGES);
+        if (totalPages === 0) {
+          throw new Error('The uploaded PDF contains no pages.');
+        }
+
+        setScanningProgress({ current: 0, total: totalPages });
+        pageImagesRef.current = new Array(totalPages);
+
+        for (let i = 1; i <= totalPages; i++) {
+          if (activeRunIdRef.current !== runId) throw createAbortError();
+
+          const pageIndex = i - 1;
+          const page = await pdf.getPage(i);
+          if (activeRunIdRef.current !== runId) throw createAbortError();
+
+          const baseViewport = page.getViewport({ scale: 1.0 });
+          const renderScale = computeBoundedPdfScale(
+            baseViewport.width,
+            baseViewport.height,
+            PDF_RENDER_SCALE
+          );
+          const viewport = page.getViewport({ scale: renderScale });
+          const canvasWidth = Math.max(1, Math.min(MAX_CANVAS_EDGE, Math.floor(viewport.width)));
+          const canvasHeight = Math.max(1, Math.min(MAX_CANVAS_EDGE, Math.floor(viewport.height)));
+
+          const canvas = document.createElement('canvas');
+          let imageData;
+          let pageSrc;
+          try {
+            canvas.width = canvasWidth;
+            canvas.height = canvasHeight;
+            const context = canvas.getContext('2d');
+            if (!context) {
+              throw new Error('Could not acquire 2D canvas context.');
+            }
+            context.fillStyle = 'white';
+            context.fillRect(0, 0, canvas.width, canvas.height);
+            await page.render({ canvasContext: context, viewport }).promise;
+            if (activeRunIdRef.current !== runId) throw createAbortError();
+
+            pageSrc = canvas.toDataURL('image/png');
+            imageData = context.getImageData(0, 0, canvas.width, canvas.height);
+          } finally {
+            canvas.width = 0;
+            canvas.height = 0;
+            if (typeof page.cleanup === 'function') {
+              page.cleanup();
+            }
+          }
+
+          pageImagesRef.current[pageIndex] = pageSrc;
+          if (pageIndex === 0) {
+            setOriginalImage(pageSrc);
+          }
+
+          try {
+            const payload = await sendImageDataToWorker(
+              imageData,
+              canvasWidth,
+              canvasHeight,
+              pageIndex,
+              runId
+            );
+            if (activeRunIdRef.current !== runId) throw createAbortError();
+            recordPageResult(payload, totalPages, pageIndex);
+          } catch (err) {
+            if (err?.name === 'AbortError' || activeRunIdRef.current !== runId) {
+              throw createAbortError();
+            }
+            pagesFinished.current += 1;
+            setScanningProgress({
+              current: pagesFinished.current,
+              total: totalPages
+            });
+          }
+        }
+
+        if (activeRunIdRef.current !== runId) throw createAbortError();
+        finalizeDetections();
+      } finally {
+        if (pdf && typeof pdf.destroy === 'function') {
+          await pdf.destroy();
+        }
+      }
     },
-    [dispatchToWorker]
+    [sendImageDataToWorker, recordPageResult, finalizeDetections]
   );
 
   const processFile = useCallback(
     async (uploadedFile) => {
       if (!uploadedFile || status === 'loading' || status === 'processing') return;
-      reset();
+
+      const validation = validateUploadedFile(uploadedFile);
+      if (!validation.ok) {
+        clearWorkingState();
+        setSourceFileName(uploadedFile.name || 'Unsupported file');
+        setErrorMessage({
+          title: validation.title,
+          detail: validation.detail
+        });
+        setStatus('error');
+        return;
+      }
+
+      const runId = ++activeRunIdRef.current;
+      clearWorkingState();
       setSourceFileName(uploadedFile.name || 'Pasted Image');
       setStatus('processing');
 
       try {
-        if (uploadedFile.type === 'application/pdf') {
-          await processPdf(uploadedFile);
+        if (validation.isPdf) {
+          await processPdf(uploadedFile, runId);
         } else {
           const imageSrc = await new Promise((resolve, reject) => {
             const reader = new FileReader();
             reader.onload = () => resolve(reader.result);
-            reader.onerror = reject;
+            reader.onerror = () =>
+              reject(new Error('Unable to read the uploaded file.'));
             reader.readAsDataURL(uploadedFile);
           });
+          if (activeRunIdRef.current !== runId) return;
+
           pageImagesRef.current = [imageSrc];
           setOriginalImage(imageSrc);
           setScanningProgress({ current: 0, total: 1 });
-          dispatchToWorker(imageSrc, 0);
+
+          const payload = await dispatchToWorker(imageSrc, 0, runId);
+          if (activeRunIdRef.current !== runId) return;
+          recordPageResult(payload, 1, 0);
+          finalizeDetections();
         }
-      } catch {
+      } catch (err) {
+        if (err?.name === 'AbortError' || activeRunIdRef.current !== runId) {
+          return;
+        }
+        clearWorkingState();
+        setSourceFileName(uploadedFile.name || 'Pasted Image');
+        setErrorMessage({
+          title: 'Could not process file',
+          detail:
+            err?.message ||
+            'Please check that you uploaded a valid shipping label PDF or screenshot and try again.'
+        });
         setStatus('error');
       }
     },
-    [status, reset, processPdf, dispatchToWorker]
+    [
+      status,
+      clearWorkingState,
+      processPdf,
+      dispatchToWorker,
+      recordPageResult,
+      finalizeDetections
+    ]
   );
   useEffect(() => {
     const handlePaste = (e) => {
@@ -478,10 +910,30 @@ function App() {
     const bg = readToken('background') || 'white';
     const ink = readToken('neutral-12') || 'black';
     const shadow = readToken('shadow-ui') || 'none';
-    pw.document.write(
-      `<html><head><title>Crop This Label · 4×6 Thermal Print Stage</title><style>@media print{@page{size:4in 6in;margin:0}body{margin:0;padding:0;background:transparent}img{width:100%;height:100%;object-fit:contain;display:block;border:0;box-shadow:none}}@media screen{body{margin:0;padding:24px;background:${bg};color:${ink};display:flex;justify-content:center;align-items:center;min-height:100vh;box-sizing:border-box}img{max-height:88vh;width:auto;border:2px solid ${ink};box-shadow:${shadow};display:block}}</style></head><body><img src="${processedImage}" alt="4x6 Thermal Label" onload="setTimeout(()=>{window.print();window.close();},400)" /></body></html>`
+
+    const doc = pw.document;
+    doc.title = 'Crop This Label · 4×6 Thermal Print Stage';
+
+    const styleEl = doc.createElement('style');
+    styleEl.textContent =
+      `@media print{@page{size:4in 6in;margin:0}body{margin:0;padding:0;background:transparent}img{width:100%;height:100%;object-fit:contain;display:block;border:0;box-shadow:none}}` +
+      `@media screen{body{margin:0;padding:24px;background:${bg};color:${ink};display:flex;justify-content:center;align-items:center;min-height:100vh;box-sizing:border-box}img{max-height:88vh;width:auto;border:2px solid ${ink};box-shadow:${shadow};display:block}}`;
+    doc.head.appendChild(styleEl);
+
+    const img = doc.createElement('img');
+    img.alt = '4x6 Thermal Label';
+    img.addEventListener(
+      'load',
+      () => {
+        pw.setTimeout(() => {
+          pw.print();
+          pw.close();
+        }, 400);
+      },
+      { once: true }
     );
-    pw.document.close();
+    img.src = processedImage;
+    doc.body.appendChild(img);
   };
 
   const activeCand = allDetections[detectionIndex] || null;
@@ -628,6 +1080,16 @@ function App() {
                   <span className="zone-meta">
                     100% PRIVATE · NEVER LEAVES YOUR BROWSER
                   </span>
+                  <div className="source-actions-row" style={{ marginTop: 'var(--space-3)' }}>
+                    <button
+                      type="button"
+                      className="kraft-btn"
+                      onClick={handleCancelProcessing}
+                    >
+                      <X size={14} />
+                      <span>Cancel</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
@@ -732,11 +1194,8 @@ function App() {
 
             {status === 'error' && (
               <div className="error-callout" role="alert">
-                <h2>No shipping label found</h2>
-                <p>
-                  Please check that you uploaded a valid shipping label PDF or
-                  screenshot and try again.
-                </p>
+                <h2>{errorMessage?.title || DEFAULT_ERROR_MESSAGE.title}</h2>
+                <p>{errorMessage?.detail || DEFAULT_ERROR_MESSAGE.detail}</p>
                 <div className="source-actions-row">
                   <button
                     type="button"
@@ -745,6 +1204,13 @@ function App() {
                   >
                     <Upload size={14} />
                     <span>Try Another File</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="kraft-btn"
+                    onClick={reset}
+                  >
+                    <span>Clear</span>
                   </button>
                 </div>
               </div>
