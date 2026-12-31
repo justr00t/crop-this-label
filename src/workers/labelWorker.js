@@ -1,22 +1,27 @@
 import * as ort from 'onnxruntime-web/wasm';
+import {
+  configureOrtWasmEnv,
+  createSessionWithSimdFallback
+} from './wasmConfig.js';
 
-ort.env.wasm.wasmPaths = new URL('/ort/', self.location.origin).href;
-ort.env.wasm.numThreads = 1;
-ort.env.wasm.simd = false;
-ort.env.wasm.proxy = false;
+const WASM_PATHS = new URL('/ort/', self.location.origin).href;
+configureOrtWasmEnv(ort.env.wasm, { wasmPaths: WASM_PATHS });
 
 const TARGET_SIZE = 640;
 let session = null;
 let sessionPromise = null;
 
-async function initSession(modelBuffer) {
+async function initSession(modelBuffer, { disableSimd = false } = {}) {
   if (session) return session;
   if (!sessionPromise) {
     if (!modelBuffer) {
       throw new Error('AI session not initialized.');
     }
+    if (disableSimd) {
+      ort.env.wasm.simd = false;
+    }
     const modelUint8 = new Uint8Array(modelBuffer);
-    sessionPromise = ort.InferenceSession.create(modelUint8, {
+    sessionPromise = createSessionWithSimdFallback(ort, modelUint8, {
       executionProviders: ['wasm'],
       graphOptimizationLevel: 'all'
     })
@@ -33,18 +38,27 @@ async function initSession(modelBuffer) {
 }
 
 self.onmessage = async function (e) {
-  const { type, requestId, imageData, width, height, modelBuffer, pageIndex } =
-    e.data;
+  const {
+    type,
+    requestId,
+    imageData,
+    width,
+    height,
+    modelBuffer,
+    pageIndex,
+    disableSimd
+  } = e.data;
 
   if (type === 'init') {
     try {
-      await initSession(modelBuffer);
+      await initSession(modelBuffer, { disableSimd: Boolean(disableSimd) });
       self.postMessage({ type: 'init-success', requestId });
     } catch (error) {
       self.postMessage({
         type: 'init-error',
         requestId,
-        message: error?.message || 'Model Initialization Error'
+        message: error?.message || 'Model Initialization Error',
+        simdFailed: Boolean(error?.simdFailed)
       });
     }
     return;

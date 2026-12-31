@@ -153,6 +153,7 @@ function App() {
   const workerRef = useRef(null);
   const workerReadyPromiseRef = useRef(null);
   const workerInitFailedRef = useRef(false);
+  const disableSimdRef = useRef(false);
   const modelAbortControllerRef = useRef(null);
   const rejectWorkerInitRef = useRef(null);
   const pendingWorkerRequestRef = useRef(null);
@@ -174,7 +175,7 @@ function App() {
     document.documentElement.setAttribute('data-theme', next);
   };
 
-  const spawnWorker = useCallback(() => {
+  const spawnWorker = useCallback(function spawn() {
     if (modelAbortControllerRef.current) {
       modelAbortControllerRef.current.abort();
       modelAbortControllerRef.current = null;
@@ -235,12 +236,30 @@ function App() {
     workerReadyPromiseRef.current = initPromise;
 
     worker.onmessage = (e) => {
-      const { type, requestId, payload, message } = e.data || {};
+      const { type, requestId, payload, message, simdFailed } = e.data || {};
       if (type === 'init-success') {
         settleResolve();
         return;
       }
       if (type === 'init-error') {
+        if (simdFailed && !disableSimdRef.current) {
+          disableSimdRef.current = true;
+          if (rejectWorkerInitRef.current === settleReject) {
+            rejectWorkerInitRef.current = null;
+          }
+          spawn();
+          const retryPromise = workerReadyPromiseRef.current;
+          if (retryPromise) {
+            retryPromise.then(settleResolve, settleReject);
+          } else {
+            settleReject(
+              createInitError(
+                message || 'Unable to initialize the label detection model.'
+              )
+            );
+          }
+          return;
+        }
         settleReject(
           createInitError(
             message || 'Unable to initialize the label detection model.'
@@ -288,7 +307,14 @@ function App() {
         if (controller.signal.aborted || workerRef.current !== worker) {
           return;
         }
-        worker.postMessage({ type: 'init', modelBuffer: buffer }, [buffer]);
+        worker.postMessage(
+          {
+            type: 'init',
+            modelBuffer: buffer,
+            disableSimd: disableSimdRef.current
+          },
+          [buffer]
+        );
       })
       .catch((err) => {
         if (err?.name === 'AbortError' || controller.signal.aborted) {
