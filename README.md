@@ -13,7 +13,7 @@ All PDF rasterization and YOLOv8 object detection run locally in your browser vi
 - **3-Way Carrier Intake (`Zone A`)**:
   - Drag-and-drop or browse multi-page `.pdf`, `.png`, `.jpg`, or `.webp` carrier sheets.
   - Press `Ctrl+V` / `Cmd+V` anywhere in the window to paste a shipping label screenshot directly from your clipboard.
-  - Click **Load Sample Carrier Sheet** to test the multi-candidate 4×6 stage immediately without uploading a file.
+  - Click **Load Sample Carrier Sheet** in the ready state to generate a synthetic `8.5" × 11"` carrier sheet in your browser and test local ONNX detection and 4×6 cropping without uploading a private label.
 - **Highlighted Source Sheet & Multi-Candidate Selector**:
   - Displays a thumbnail of the `8.5" × 11"` source carrier sheet with an SVG bounding-box overlay showing the active detection region.
   - Switch between up to 3 detected label regions per document sorted by YOLOv8 confidence score.

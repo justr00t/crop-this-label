@@ -12,7 +12,8 @@ import {
   ShieldCheck,
   Sun,
   Moon,
-  X
+  X,
+  FileText
 } from 'lucide-react';
 import * as pdfjsLib from 'pdfjs-dist/build/pdf.mjs';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
@@ -60,6 +61,7 @@ import {
   normalizeRotationDeg,
   renderCroppedLabelToCanvas
 } from './utils/labelRenderer';
+import { generateSampleCarrierSheetFile } from './utils/sampleCarrierSheet';
 import './App.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -219,6 +221,7 @@ function App() {
   const [scannedPageCount, setScannedPageCount] = useState(0);
   const [isScanningMore, setIsScanningMore] = useState(false);
   const [isBatchExporting, setIsBatchExporting] = useState(false);
+  const [isGeneratingSample, setIsGeneratingSample] = useState(false);
   const [fitMode, setFitMode] = useState(FIT_MODES.FIT);
   const [scanningProgress, setScanningProgress] = useState({ current: 0, total: 0 });
   const [errorMessage, setErrorMessage] = useState(null);
@@ -1715,6 +1718,35 @@ function App() {
     [processFile, announce]
   );
 
+  const handleLoadSampleSheet = useCallback(async () => {
+    if (isGeneratingSample || statusRef.current !== 'ready') {
+      return;
+    }
+
+    setIsGeneratingSample(true);
+    setIntakeNotice(null);
+    try {
+      const sampleFile = await generateSampleCarrierSheetFile();
+      if (!isMountedRef.current || statusRef.current !== 'ready') {
+        return;
+      }
+      await processFile(sampleFile);
+    } catch {
+      if (!isMountedRef.current) return;
+      announce('');
+      setErrorMessage({
+        title: 'Could not generate sample carrier sheet',
+        detail:
+          'Your browser could not encode the synthetic sample sheet. Try uploading a shipping label file directly.'
+      });
+      setStatus('error');
+    } finally {
+      if (isMountedRef.current) {
+        setIsGeneratingSample(false);
+      }
+    }
+  }, [isGeneratingSample, processFile, announce]);
+
   useEffect(() => {
     if (status === 'ready' && pendingFileRef.current) {
       const queuedFile = pendingFileRef.current;
@@ -2472,6 +2504,20 @@ function App() {
                   triggerRef={dropzoneRef}
                   onBrowse={() => fileInputRef.current?.click()}
                 />
+
+                {status === 'ready' && (
+                  <div className="sample-intake-row">
+                    <button
+                      type="button"
+                      className="kraft-btn sample-sheet-btn"
+                      onClick={handleLoadSampleSheet}
+                      disabled={status === 'processing' || isGeneratingSample}
+                    >
+                      <FileText size={14} aria-hidden="true" />
+                      <span>Load Sample Carrier Sheet</span>
+                    </button>
+                  </div>
+                )}
 
                 <p className="progressive-hint">
                   We'll automatically find and crop your 4×6 label.
