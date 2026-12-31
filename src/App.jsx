@@ -7,6 +7,7 @@ import {
   Printer,
   Download,
   Coffee,
+  ShieldCheck,
   Sun,
   Moon,
   X
@@ -33,13 +34,20 @@ import {
   getBatchProgressSummary
 } from './utils/batchWorkflow';
 import { buildPrintDocumentHtml } from './utils/printDocument';
+import {
+  LABEL_TARGET_WIDTH,
+  LABEL_TARGET_HEIGHT,
+  FIT_MODES,
+  normalizeRotationDeg,
+  renderCroppedLabelToCanvas
+} from './utils/labelRenderer';
 import './App.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 const CONFIG = {
-  TARGET_WIDTH: 1200,
-  TARGET_HEIGHT: 1800
+  TARGET_WIDTH: LABEL_TARGET_WIDTH,
+  TARGET_HEIGHT: LABEL_TARGET_HEIGHT
 };
 
 const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
@@ -137,6 +145,41 @@ function createInitError(message) {
 }
 
 const COFFEE_URL = 'https://buymeacoffee.com/cropthislabel';
+const THEME_STORAGE_KEY = 'crop-this-label-theme';
+const THEME_COLORS = {
+  light: '#f9f8f7',
+  dark: '#1a1919'
+};
+
+function readSavedTheme() {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'light' || saved === 'dark') {
+      return saved;
+    }
+  } catch {
+    // Ignore storage access errors in restricted browsing contexts.
+  }
+  return null;
+}
+
+function writeSavedTheme(nextTheme) {
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, nextTheme);
+    return true;
+  } catch {
+    // Ignore storage access errors in restricted browsing contexts.
+    return false;
+  }
+}
+
+function applyThemeToDocument(nextTheme) {
+  document.documentElement.setAttribute('data-theme', nextTheme);
+  const metaThemeColor = document.querySelector('meta[name="theme-color"]');
+  if (metaThemeColor) {
+    metaThemeColor.setAttribute('content', THEME_COLORS[nextTheme] || THEME_COLORS.light);
+  }
+}
 
 function App() {
   const [status, setStatus] = useState('ready');
@@ -156,6 +199,7 @@ function App() {
   const [scannedPageCount, setScannedPageCount] = useState(0);
   const [isScanningMore, setIsScanningMore] = useState(false);
   const [isBatchExporting, setIsBatchExporting] = useState(false);
+  const [fitMode, setFitMode] = useState(FIT_MODES.FIT);
   const [scanningProgress, setScanningProgress] = useState({ current: 0, total: 0 });
   const [errorMessage, setErrorMessage] = useState(null);
 
@@ -194,6 +238,9 @@ function App() {
   const thumbnailPromisesRef = useRef(new Map());
   const objectUrlsRef = useRef([]);
   const sourceImageRef = useRef(null);
+  const activeCropRef = useRef(null);
+  const rotationDegRef = useRef(0);
+  const fitModeRef = useRef(FIT_MODES.FIT);
   const totalPagesRef = useRef(0);
   const pdfTotalPagesRef = useRef(0);
   const scannedPageCountRef = useRef(0);
@@ -206,12 +253,42 @@ function App() {
   const resultsAccumulator = useRef([]);
   const pagesFinished = useRef(0);
   const finalizeDetectionsRef = useRef(null);
+  const hasManualThemeOverrideRef = useRef(false);
 
   const toggleTheme = () => {
     const next = theme === 'dark' ? 'light' : 'dark';
     setTheme(next);
-    document.documentElement.setAttribute('data-theme', next);
+    applyThemeToDocument(next);
+    if (!writeSavedTheme(next)) {
+      hasManualThemeOverrideRef.current = true;
+    }
   };
+
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') {
+      return undefined;
+    }
+
+    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+    const handleSchemeChange = (event) => {
+      if (hasManualThemeOverrideRef.current || readSavedTheme() !== null) {
+        return;
+      }
+      const next = event.matches ? 'dark' : 'light';
+      setTheme(next);
+      applyThemeToDocument(next);
+    };
+
+    if (typeof mediaQuery.addEventListener === 'function') {
+      mediaQuery.addEventListener('change', handleSchemeChange);
+      return () => mediaQuery.removeEventListener('change', handleSchemeChange);
+    }
+    if (typeof mediaQuery.addListener === 'function') {
+      mediaQuery.addListener(handleSchemeChange);
+      return () => mediaQuery.removeListener(handleSchemeChange);
+    }
+    return undefined;
+  }, []);
 
   useEffect(() => {
     statusRef.current = status;
@@ -238,6 +315,7 @@ function App() {
     objectUrlsRef.current = [];
 
     sourceImageRef.current = null;
+    activeCropRef.current = null;
     pageThumbnailsRef.current = [];
     thumbnailPromisesRef.current.clear();
     totalPagesRef.current = 0;
@@ -519,12 +597,13 @@ function App() {
   }, [revokeProcessedImageUrl]);
 
   const setCachedCropUrl = useCallback(
-    (labelId, url, savedRotationDeg) => {
+    (labelId, url, savedRotationDeg, savedFitMode = fitModeRef.current) => {
       if (!labelId || !url) return;
       const prev = croppedCacheRef.current.get(labelId);
       croppedCacheRef.current.set(labelId, {
         url,
-        rotationDeg: savedRotationDeg
+        rotationDeg: savedRotationDeg,
+        fitMode: savedFitMode
       });
       if (
         prev &&
@@ -588,7 +667,8 @@ function App() {
           setCachedCropUrl(
             cacheMeta.labelId,
             nextUrl,
-            cacheMeta.rotationDeg || 0
+            cacheMeta.rotationDeg || 0,
+            cacheMeta.fitMode || fitModeRef.current
           );
         }
         releaseProcessedImageUrl(nextUrl);
@@ -602,94 +682,60 @@ function App() {
   );
 
   const drawCroppedToCanvas = useCallback(
-    (targetCanvas, source, sx, sy, sw, sh, savedRotationDeg = 0) => {
+    (
+      targetCanvas,
+      source,
+      sx,
+      sy,
+      sw,
+      sh,
+      savedRotationDeg = 0,
+      mode = fitModeRef.current
+    ) => {
       if (!targetCanvas) return false;
-      const normalizedRot = ((savedRotationDeg % 360) + 360) % 360;
-
-      const baseCanvas =
-        normalizedRot === 0 ? targetCanvas : document.createElement('canvas');
-      try {
-        baseCanvas.width = CONFIG.TARGET_WIDTH;
-        baseCanvas.height = CONFIG.TARGET_HEIGHT;
-        const baseCtx = baseCanvas.getContext('2d');
-        if (!baseCtx) return false;
-
-        baseCtx.fillStyle = 'white';
-        baseCtx.fillRect(0, 0, baseCanvas.width, baseCanvas.height);
-        baseCtx.save();
-        const isLandscape = sw > sh;
-        if (isLandscape) {
-          baseCtx.translate(baseCanvas.width / 2, baseCanvas.height / 2);
-          baseCtx.rotate((90 * Math.PI) / 180);
-          baseCtx.drawImage(
-            source,
-            sx,
-            sy,
-            sw,
-            sh,
-            -baseCanvas.height / 2,
-            -baseCanvas.width / 2,
-            baseCanvas.height,
-            baseCanvas.width
-          );
-        } else {
-          baseCtx.drawImage(
-            source,
-            sx,
-            sy,
-            sw,
-            sh,
-            0,
-            0,
-            baseCanvas.width,
-            baseCanvas.height
-          );
-        }
-        baseCtx.restore();
-
-        if (normalizedRot === 0) {
-          return true;
-        }
-
-        const swapAxes = normalizedRot % 180 !== 0;
-        targetCanvas.width = swapAxes
-          ? baseCanvas.height
-          : baseCanvas.width;
-        targetCanvas.height = swapAxes
-          ? baseCanvas.width
-          : baseCanvas.height;
-        const targetCtx = targetCanvas.getContext('2d');
-        if (!targetCtx) return false;
-
-        targetCtx.save();
-        targetCtx.clearRect(0, 0, targetCanvas.width, targetCanvas.height);
-        targetCtx.translate(targetCanvas.width / 2, targetCanvas.height / 2);
-        targetCtx.rotate((normalizedRot * Math.PI) / 180);
-        targetCtx.drawImage(
-          baseCanvas,
-          -baseCanvas.width / 2,
-          -baseCanvas.height / 2
-        );
-        targetCtx.restore();
-        return true;
-      } finally {
-        if (baseCanvas !== targetCanvas) {
-          baseCanvas.width = 0;
-          baseCanvas.height = 0;
-        }
-      }
+      return Boolean(
+        renderCroppedLabelToCanvas(
+          targetCanvas,
+          { source, sx, sy, sw, sh },
+          {
+            rotationDeg: normalizeRotationDeg(savedRotationDeg),
+            fitMode: mode,
+            targetWidth: CONFIG.TARGET_WIDTH,
+            targetHeight: CONFIG.TARGET_HEIGHT
+          }
+        )
+      );
     },
     []
   );
 
   const drawCroppedOutput = useCallback(
-    (source, sx, sy, sw, sh, runId, seq, labelId = null, savedRotationDeg = 0) => {
+    (
+      source,
+      sx,
+      sy,
+      sw,
+      sh,
+      runId,
+      seq,
+      labelId = null,
+      savedRotationDeg = 0,
+      mode = fitModeRef.current
+    ) => {
       const canvas = processedCanvasRef.current;
-      if (
-        !drawCroppedToCanvas(canvas, source, sx, sy, sw, sh, savedRotationDeg)
-      ) {
-        return false;
-      }
+      if (!canvas) return false;
+
+      const cropSpec = { source, sx, sy, sw, sh, runId };
+      activeCropRef.current = cropSpec;
+
+      const layout = renderCroppedLabelToCanvas(canvas, cropSpec, {
+        rotationDeg: savedRotationDeg,
+        fitMode: mode,
+        targetWidth: CONFIG.TARGET_WIDTH,
+        targetHeight: CONFIG.TARGET_HEIGHT
+      });
+      if (!layout) return false;
+
       publishCanvasBlob(
         canvas,
         seq,
@@ -709,11 +755,13 @@ function App() {
             }
           }
         },
-        labelId ? { labelId, rotationDeg: savedRotationDeg } : null
+        labelId
+          ? { labelId, rotationDeg: savedRotationDeg, fitMode: mode }
+          : null
       );
       return true;
     },
-    [drawCroppedToCanvas, publishCanvasBlob, announce]
+    [publishCanvasBlob, announce]
   );
 
   const renderFullResPdfPage = useCallback(async (pageIndex, isStale) => {
@@ -783,11 +831,16 @@ function App() {
   const renderDetectionBlobUrl = useCallback(
     async (detection, savedRotationDeg, isStale) => {
       if (!detection) return null;
-      const normalizedRot = ((savedRotationDeg % 360) + 360) % 360;
+      const normalizedRot = normalizeRotationDeg(savedRotationDeg);
+      const activeFitMode = fitModeRef.current;
       const cached = detection.id
         ? croppedCacheRef.current.get(detection.id)
         : null;
-      if (cached && cached.rotationDeg === normalizedRot) {
+      if (
+        cached &&
+        cached.rotationDeg === normalizedRot &&
+        cached.fitMode === activeFitMode
+      ) {
         return cached.url;
       }
 
@@ -844,7 +897,7 @@ function App() {
           return null;
         }
         if (detection.id) {
-          setCachedCropUrl(detection.id, url, normalizedRot);
+          setCachedCropUrl(detection.id, url, normalizedRot, activeFitMode);
         }
         return url;
       } finally {
@@ -875,12 +928,17 @@ function App() {
 
       activeLabelIdRef.current = detection.id || null;
       setDetectionIndex(index);
+      rotationDegRef.current = savedRotation;
       setRotationDeg(savedRotation);
 
       const cached = detection.id
         ? croppedCacheRef.current.get(detection.id)
         : null;
-      if (cached && cached.rotationDeg === savedRotation) {
+      if (
+        cached &&
+        cached.rotationDeg === savedRotation &&
+        cached.fitMode === fitModeRef.current
+      ) {
         releaseProcessedImageUrl(cached.url);
         setProcessedImage(cached.url);
       }
@@ -1057,6 +1115,7 @@ function App() {
     setAllDetections([]);
     setDetectionIndex(0);
     candidateOptionRefs.current = [];
+    rotationDegRef.current = 0;
     setRotationDeg(0);
     setSortMode('page');
     sortModeRef.current = 'page';
@@ -1066,6 +1125,8 @@ function App() {
     setScannedPageCount(0);
     setIsScanningMore(false);
     setIsBatchExporting(false);
+    fitModeRef.current = FIT_MODES.FIT;
+    setFitMode(FIT_MODES.FIT);
     setScanningProgress({ current: 0, total: 0 });
     setErrorMessage(null);
     rejectPendingWorkerRequests();
@@ -1485,51 +1546,50 @@ function App() {
     if (file) processFile(file);
   };
 
+  const rerenderActiveCrop = useCallback(
+    (nextRotation, nextFitMode) => {
+      const activeCrop = activeCropRef.current;
+      const canvas = processedCanvasRef.current;
+      if (!activeCrop || !canvas) return false;
+
+      const layout = renderCroppedLabelToCanvas(canvas, activeCrop, {
+        rotationDeg: nextRotation,
+        fitMode: nextFitMode,
+        targetWidth: CONFIG.TARGET_WIDTH,
+        targetHeight: CONFIG.TARGET_HEIGHT
+      });
+      if (!layout) return false;
+
+      const seq = ++processedImageSeqRef.current;
+      const activeId = activeLabelIdRef.current;
+      publishCanvasBlob(
+        canvas,
+        seq,
+        null,
+        activeId
+          ? {
+              labelId: activeId,
+              rotationDeg: nextRotation,
+              fitMode: nextFitMode
+            }
+          : null
+      );
+      return true;
+    },
+    [publishCanvasBlob]
+  );
+
   const handleRotate = (angle = 90) => {
-    if (!processedImage) return;
-    const canvas = processedCanvasRef.current;
-    if (!canvas || !canvas.width || !canvas.height) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const oldWidth = canvas.width;
-    const oldHeight = canvas.height;
-
-    const buffer = document.createElement('canvas');
-    buffer.width = oldWidth;
-    buffer.height = oldHeight;
-    const bufferCtx = buffer.getContext('2d');
-    if (!bufferCtx) return;
-    bufferCtx.drawImage(canvas, 0, 0);
-
-    if (angle % 180 !== 0) {
-      canvas.width = oldHeight;
-      canvas.height = oldWidth;
-    }
-
-    ctx.save();
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.translate(canvas.width / 2, canvas.height / 2);
-    ctx.rotate((angle * Math.PI) / 180);
-    ctx.drawImage(buffer, -oldWidth / 2, -oldHeight / 2);
-    ctx.restore();
-
-    buffer.width = 0;
-    buffer.height = 0;
-
-    const seq = ++processedImageSeqRef.current;
-    const nextRotation = (rotationDeg + angle) % 360;
-    const activeId = activeLabelIdRef.current;
+    if (!processedImage || !activeCropRef.current) return;
+    const nextRotation = normalizeRotationDeg(rotationDegRef.current + angle);
+    rotationDegRef.current = nextRotation;
     setRotationDeg(nextRotation);
+    const activeId = activeLabelIdRef.current;
     if (activeId) {
       updateLabelState(activeId, { rotationDeg: nextRotation });
     }
-    publishCanvasBlob(
-      canvas,
-      seq,
-      null,
-      activeId ? { labelId: activeId, rotationDeg: nextRotation } : null
-    );
+    if (!rerenderActiveCrop(nextRotation, fitModeRef.current)) return;
+
     announce(
       nextRotation === 0
         ? 'Label rotated to 0 degrees. Ready to print.'
@@ -1539,13 +1599,33 @@ function App() {
 
   const handleResetRotation = () => {
     const activeDetection = allDetections[detectionIndex];
-    if (activeDetection) {
-      if (activeDetection.id) {
-        updateLabelState(activeDetection.id, { rotationDeg: 0 });
-      }
+    if (activeDetection?.id) {
+      updateLabelState(activeDetection.id, { rotationDeg: 0 });
+    }
+    if (activeCropRef.current) {
+      rotationDegRef.current = 0;
+      setRotationDeg(0);
+      rerenderActiveCrop(0, fitModeRef.current);
+      announce('Label orientation reset to 0 degrees.');
+    } else if (activeDetection) {
       applyCrop(activeDetection, detectionIndex, 0);
       announce('Label orientation reset to 0 degrees.');
     }
+  };
+
+  const handleFitModeChange = (nextMode) => {
+    if (!processedImage || !activeCropRef.current || nextMode === fitModeRef.current) {
+      return;
+    }
+    fitModeRef.current = nextMode;
+    setFitMode(nextMode);
+    if (!rerenderActiveCrop(rotationDegRef.current, nextMode)) return;
+
+    announce(
+      nextMode === FIT_MODES.FIT
+        ? 'Fit Ratio enabled. Aspect ratio locked for 4 by 6 thermal printing.'
+        : 'Fill 4 by 6 enabled. Label scaled edge to edge.'
+    );
   };
 
   const handleSortModeChange = (nextMode) => {
@@ -1601,7 +1681,6 @@ function App() {
       shadow: readToken('shadow-ui') || 'none'
     };
   };
-
   const handlePrint = () => {
     if (!processedImage) return;
     const printUrl = processedImage;
@@ -1814,11 +1893,12 @@ function App() {
         activeDetectionIndex + 1
       )
     : '';
+  const fitModeLabel = fitMode === FIT_MODES.FIT ? 'FIT LOCKED' : 'FILL 4×6';
   const stageMetaText = isMultiLabelBatch
-    ? `4" × 6" · LABEL ${activeDetectionIndex + 1} OF ${allDetections.length} · ${
+    ? `4" × 6" · LABEL ${activeDetectionIndex + 1} OF ${allDetections.length} · ${fitModeLabel} · ${
         rotationDeg > 0 ? `ROTATED ${rotationDeg}°` : 'READY TO PRINT'
       }`
-    : `4" × 6" · ${rotationDeg > 0 ? `ROTATED ${rotationDeg}°` : 'READY TO PRINT'}`;
+    : `4" × 6" · ${fitModeLabel} · ${rotationDeg > 0 ? `ROTATED ${rotationDeg}°` : 'READY TO PRINT'}`;
 
   useEffect(() => {
     candidateOptionRefs.current.length = allDetections.length;
@@ -1880,6 +1960,11 @@ function App() {
               <p>4×6 Thermal Label Cropper</p>
             </div>
           </div>
+
+          <span className="wasm-pill">
+            <ShieldCheck size={14} aria-hidden="true" />
+            <span>Local Processing · Files never leave your browser</span>
+          </span>
 
           <div className="masthead-actions">
             <button
@@ -2037,7 +2122,7 @@ function App() {
                       found
                     </h3>
                     <p>
-                      Cropped, straightened, and sized for a 4×6 thermal printer.
+                      Cropped, auto-oriented, and sized for a 4×6 thermal printer.
                     </p>
                     <div className="source-actions-row">
                       <button
@@ -2192,7 +2277,7 @@ function App() {
                                 }
                               >
                                 {isBestMatch
-                                  ? 'Best Match'
+                                  ? `Best Match · ${Math.round(cand.confidence * 100)}%`
                                   : `${Math.round(cand.confidence * 100)}% Match`}
                               </span>
                             )}
@@ -2322,6 +2407,30 @@ function App() {
                 <RotateCcw size={14} />
                 <span>Reset</span>
               </button>
+              <div
+                className="fit-mode-toggle"
+                role="group"
+                aria-label="Label scaling mode"
+              >
+                <button
+                  type="button"
+                  className="fit-mode-btn"
+                  aria-pressed={fitMode === FIT_MODES.FIT}
+                  onClick={() => handleFitModeChange(FIT_MODES.FIT)}
+                  disabled={!processedImage}
+                >
+                  Fit Ratio
+                </button>
+                <button
+                  type="button"
+                  className="fit-mode-btn"
+                  aria-pressed={fitMode === FIT_MODES.FILL}
+                  onClick={() => handleFitModeChange(FIT_MODES.FILL)}
+                  disabled={!processedImage}
+                >
+                  Fill 4×6
+                </button>
+              </div>
             </div>
 
             <div className="export-controls-stack">
