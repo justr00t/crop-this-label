@@ -25,7 +25,7 @@ import {
   extractDetectionImageData,
   canvasToObjectUrl
 } from './utils/pdfPipeline';
-import { buildPrintDocumentHtml } from './utils/printDocument';
+import { PRINT_ACTIVE_ATTR, waitForImageReady } from './utils/printSheet';
 import './App.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -176,6 +176,9 @@ function App() {
   const processedImageSeqRef = useRef(0);
   const pendingPrintUrlsRef = useRef(new Map());
   const deferredRevokeUrlsRef = useRef(new Set());
+  const printImageRef = useRef(null);
+  const isPreparingPrintRef = useRef(false);
+  const isMountedRef = useRef(true);
   const pdfDocRef = useRef(null);
   const fullPageCanvasCacheRef = useRef(new Map());
   const pageThumbnailsRef = useRef([]);
@@ -1148,66 +1151,80 @@ function App() {
     }
   };
 
-  const handlePrint = () => {
-    if (!processedImage) return;
-    const printUrl = processedImage;
-    const pw = window.open('', '_blank');
-    if (!pw) {
-      alert('Allow popups to print.');
+  const pinPrintUrl = useCallback((url) => {
+    if (!url || !url.startsWith('blob:')) return;
+    const nextCount = (pendingPrintUrlsRef.current.get(url) || 0) + 1;
+    pendingPrintUrlsRef.current.set(url, nextCount);
+  }, []);
+
+  const releasePrintUrl = useCallback((url) => {
+    if (!url || !url.startsWith('blob:')) return;
+    const prevCount = pendingPrintUrlsRef.current.get(url) || 0;
+    if (prevCount <= 1) {
+      pendingPrintUrlsRef.current.delete(url);
+      if (deferredRevokeUrlsRef.current.has(url)) {
+        deferredRevokeUrlsRef.current.delete(url);
+        URL.revokeObjectURL(url);
+      }
+    } else {
+      pendingPrintUrlsRef.current.set(url, prevCount - 1);
+    }
+  }, []);
+
+  const releaseAllPrintPins = useCallback(() => {
+    for (const url of Array.from(pendingPrintUrlsRef.current.keys())) {
+      pendingPrintUrlsRef.current.delete(url);
+      if (deferredRevokeUrlsRef.current.has(url)) {
+        deferredRevokeUrlsRef.current.delete(url);
+        URL.revokeObjectURL(url);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    const handleAfterPrint = () => {
+      document.documentElement.removeAttribute(PRINT_ACTIVE_ATTR);
+      releaseAllPrintPins();
+    };
+    window.addEventListener('afterprint', handleAfterPrint);
+    return () => {
+      isMountedRef.current = false;
+      window.removeEventListener('afterprint', handleAfterPrint);
+      document.documentElement.removeAttribute(PRINT_ACTIVE_ATTR);
+      releaseAllPrintPins();
+    };
+  }, [releaseAllPrintPins]);
+
+  const handlePrint = async () => {
+    if (status !== 'success' || !processedImage || isPreparingPrintRef.current) {
       return;
     }
 
-    const isBlobUrl = printUrl.startsWith('blob:');
-    let printPinReleased = false;
-    if (isBlobUrl) {
-      const nextCount = (pendingPrintUrlsRef.current.get(printUrl) || 0) + 1;
-      pendingPrintUrlsRef.current.set(printUrl, nextCount);
-    }
-    const releasePrintPin = () => {
-      if (!isBlobUrl || printPinReleased) return;
-      printPinReleased = true;
-      const prevCount = pendingPrintUrlsRef.current.get(printUrl) || 0;
-      if (prevCount <= 1) {
-        pendingPrintUrlsRef.current.delete(printUrl);
-        if (deferredRevokeUrlsRef.current.has(printUrl)) {
-          deferredRevokeUrlsRef.current.delete(printUrl);
-          URL.revokeObjectURL(printUrl);
-        }
-      } else {
-        pendingPrintUrlsRef.current.set(printUrl, prevCount - 1);
+    const printUrl = processedImage;
+    isPreparingPrintRef.current = true;
+    pinPrintUrl(printUrl);
+
+    try {
+      const ready = await waitForImageReady(printImageRef.current);
+      if (
+        !ready ||
+        !isMountedRef.current ||
+        processedImageUrlRef.current !== printUrl
+      ) {
+        releasePrintUrl(printUrl);
+        return;
       }
-    };
 
-    const styles = getComputedStyle(document.documentElement);
-    const readToken = (name) => styles.getPropertyValue(['', '', name].join('-')).trim();
-    const bg = readToken('background') || 'white';
-    const ink = readToken('neutral-12') || 'black';
-    const shadow = readToken('shadow-ui') || 'none';
-
-    const lang = document.documentElement.lang || 'en';
-    const doc = pw.document;
-    doc.open();
-    doc.write(buildPrintDocumentHtml({ lang, bg, ink, shadow }));
-    doc.close();
-
-    const img = doc.createElement('img');
-    img.alt = '4x6 Thermal Label';
-    img.addEventListener(
-      'load',
-      () => {
-        pw.setTimeout(() => {
-          pw.print();
-          releasePrintPin();
-          pw.close();
-        }, 400);
-      },
-      { once: true }
-    );
-    img.addEventListener('error', releasePrintPin, { once: true });
-    pw.addEventListener('pagehide', releasePrintPin, { once: true });
-    pw.addEventListener('beforeunload', releasePrintPin, { once: true });
-    img.src = printUrl;
-    doc.body.appendChild(img);
+      document.documentElement.setAttribute(PRINT_ACTIVE_ATTR, 'true');
+      isPreparingPrintRef.current = false;
+      window.print();
+    } catch {
+      document.documentElement.removeAttribute(PRINT_ACTIVE_ATTR);
+      releasePrintUrl(printUrl);
+    } finally {
+      isPreparingPrintRef.current = false;
+    }
   };
 
   const activeDetectionIndex =
@@ -1256,7 +1273,8 @@ function App() {
     [allDetections, activeDetectionIndex, applyCrop, announce]
   );
   return (
-    <div className="workbench-page" data-state={status}>
+    <>
+      <div className="workbench-page" data-state={status}>
       <div
         className="sr-only"
         role="status"
@@ -1637,7 +1655,19 @@ function App() {
           </div>
         </WorkbenchSection>
       </main>
-    </div>
+      </div>
+
+      {status === 'success' && processedImage && (
+        <div className="print-sheet" aria-hidden="true">
+          <img
+            ref={printImageRef}
+            src={processedImage}
+            alt="Cropped 4x6 thermal shipping label"
+            className="print-sheet-img"
+          />
+        </div>
+      )}
+    </>
   );
 }
 
