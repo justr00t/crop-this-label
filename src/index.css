@@ -64,13 +64,14 @@
   --surface-active: var(--neutral-4);
   --border-subtle: var(--neutral-6);
   --border: var(--neutral-7);
-  --border-strong: var(--neutral-8);
+  --border-strong: var(--neutral-11);
   --text-secondary: var(--neutral-11);
   --text: var(--neutral-12);
   --accent-bg-subtle: var(--accent-3);
   --accent-solid: var(--accent-9);
   --accent-solid-hover: var(--accent-10);
   --accent-text: var(--accent-11);
+  --focus-ring: var(--accent-11);
   --secondary-3: var(--orange-3);
   --secondary-9: var(--orange-9);
   --secondary-11: var(--orange-11);
@@ -457,8 +458,9 @@ div.label-sheet-frame {
 /* Keyboard Focus Ring */
 button:focus-visible,
 a:focus-visible,
-[role="button"]:focus-visible {
-  outline: 2px solid var(--accent-solid);
+[role="button"]:focus-visible,
+.guide-faq summary:focus-visible {
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 
@@ -577,11 +579,6 @@ ul.guide-carriers > li {
   cursor: pointer;
   font-weight: 600;
   color: var(--text);
-}
-
-.guide-faq summary:focus-visible {
-  outline: 2px solid var(--accent-solid);
-  outline-offset: 2px;
 }
 
 .guide-faq details p {
