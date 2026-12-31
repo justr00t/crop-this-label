@@ -39,6 +39,7 @@ function onnxRuntimeWasmPlugin() {
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react(), onnxRuntimeWasmPlugin()],
+  assetsInclude: ['**/*.onnx'],
   worker: {
     format: 'es',
   },
