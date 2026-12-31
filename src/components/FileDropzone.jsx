@@ -1,14 +1,12 @@
 import { useId } from 'react';
 import { Upload } from 'lucide-react';
+import { getDropzoneSubcopy } from '../utils/platformCopy';
 
 export function FileDropzone({
   status = 'ready',
   isDragging = false,
   triggerRef,
-  onBrowse,
-  onDragOver,
-  onDragLeave,
-  onDrop
+  onBrowse
 }) {
   const descriptionId = useId();
   const isLoading = status === 'loading';
@@ -22,22 +20,6 @@ export function FileDropzone({
     onBrowse?.();
   };
 
-  const handleContainerDragOver = (e) => {
-    if (isDisabled) {
-      e.preventDefault();
-      return;
-    }
-    onDragOver?.(e);
-  };
-
-  const handleContainerDrop = (e) => {
-    if (isDisabled) {
-      e.preventDefault();
-      return;
-    }
-    onDrop?.(e);
-  };
-
   return (
     <div
       className="dropzone-well"
@@ -45,9 +27,6 @@ export function FileDropzone({
       data-dragging={isDragging}
       data-disabled={isDisabled || undefined}
       onClick={handleContainerClick}
-      onDragOver={handleContainerDragOver}
-      onDragLeave={onDragLeave}
-      onDrop={handleContainerDrop}
     >
       <div style={{ marginBottom: 'var(--space-3)' }}>
         <Upload size={28} aria-hidden="true" />
@@ -60,7 +39,7 @@ export function FileDropzone({
       <p id={descriptionId} className="dropzone-subcopy">
         {isLoading
           ? 'Loading the on-device label detection model · Upload will unlock automatically'
-          : 'Or click to browse · Press Ctrl+V to paste from clipboard · Multi-page PDF, PNG, JPG, WEBP'}
+          : getDropzoneSubcopy()}
       </p>
       <button
         ref={triggerRef}
@@ -82,7 +61,6 @@ export function FileDropzone({
         <li>[PNG]</li>
         <li>[JPG]</li>
         <li>[WEBP]</li>
-        <li>[CTRL+V PASTE]</li>
       </ul>
     </div>
   );

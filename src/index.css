@@ -23,6 +23,9 @@
   --error-3: #ffebe9;
   --error-9: #e1524f;
   --error-11: #974843;
+  --success-3: #e0f8e0;
+  --success-9: #5ad664;
+  --success-11: #337437;
 
   /* Semantic Surface & Ink Aliases */
   --background: var(--neutral-1);
@@ -95,6 +98,9 @@
   --error-3: #331a18;
   --error-9: #e1524f;
   --error-11: #f49c95;
+  --success-3: #152715;
+  --success-9: #5ad664;
+  --success-11: #88cb8a;
 }
 
 /* ==========================================================================
@@ -160,6 +166,7 @@ header.app-masthead {
   width: 100%;
   padding: var(--space-3) var(--space-6);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-4);
@@ -186,6 +193,25 @@ header.app-masthead {
   color: var(--text-secondary);
   letter-spacing: 0.04em;
   text-transform: uppercase;
+}
+
+header.app-masthead span.wasm-pill {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--success-11);
+  background-color: var(--success-3);
+  border: 1.5px solid var(--success-9);
+  border-radius: var(--radius-ui);
+  padding: 0.25rem 0.65rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+header.app-masthead span.wasm-pill svg {
+  flex-shrink: 0;
 }
 
 /* Progressive Focus Workbench (Step 1 -> Step 2 Separated Stations) */
@@ -394,7 +420,8 @@ div.label-sheet-frame {
   padding: var(--space-3);
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
+  align-items: center;
+  justify-content: center;
   position: relative;
 }
 
