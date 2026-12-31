@@ -1,5 +1,5 @@
 import { useId } from 'react';
-import { Upload } from 'lucide-react';
+import { Loader2, Upload } from 'lucide-react';
 import { getDropzoneSubcopy } from '../utils/platformCopy';
 
 export function FileDropzone({
@@ -29,7 +29,11 @@ export function FileDropzone({
       onClick={handleContainerClick}
     >
       <div style={{ marginBottom: 'var(--space-3)' }}>
-        <Upload size={28} aria-hidden="true" />
+        {isLoading ? (
+          <Loader2 size={28} className="icon-spin" aria-hidden="true" />
+        ) : (
+          <Upload size={28} aria-hidden="true" />
+        )}
       </div>
       <h3 className="dropzone-headline">
         {isLoading
