@@ -1,8 +1,10 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Upload,
+  Crop,
   RotateCw,
   RotateCcw,
+  RefreshCw,
   FlipVertical,
   Printer,
   Download,
@@ -17,8 +19,17 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import modelUrl from './assets/label-model.onnx';
 import { BrandLogo } from './components/BrandLogo';
 import { FileDropzone } from './components/FileDropzone';
+import { ManualCropModal } from './components/ManualCropModal';
+import { GlobalDropOverlay } from './components/GlobalDropOverlay';
+import { IntakeNotice } from './components/IntakeNotice';
 import { WorkbenchSection } from './components/WorkbenchSection';
 import { useWorkbenchAccessibility } from './hooks/useWorkbenchAccessibility';
+import {
+  BUSY_DROP_NOTICE,
+  buildMultiFileNotice,
+  extractDroppedFiles,
+  hasFileDragPayload
+} from './utils/dragDrop';
 import {
   DETECTION_SIZE,
   computeDetectionScale,
@@ -33,7 +44,15 @@ import {
   buildLabelFilename,
   getBatchProgressSummary
 } from './utils/batchWorkflow';
-import { buildPrintDocumentHtml } from './utils/printDocument';
+import { PRINT_ACTIVE_ATTR, waitForImageReady } from './utils/printSheet';
+import {
+  MODEL_STARTUP_TIMEOUT_MS,
+  MODEL_LOAD_ERROR_MESSAGE,
+  isUploadBlockedStatus,
+  isFatalWorkerError,
+  formatDetectorError,
+  resolvePdfCompletionOutcome
+} from './utils/modelLifecycle';
 import {
   LABEL_TARGET_WIDTH,
   LABEL_TARGET_HEIGHT,
@@ -182,11 +201,12 @@ function applyThemeToDocument(nextTheme) {
 }
 
 function App() {
-  const [status, setStatus] = useState('ready');
+  const [status, setStatus] = useState('loading');
   const [theme, setTheme] = useState(
     () => document.documentElement.getAttribute('data-theme') || 'light'
   );
   const [isDragging, setIsDragging] = useState(false);
+  const [intakeNotice, setIntakeNotice] = useState(null);
   const [sourceFileName, setSourceFileName] = useState('Waiting for file');
   const [originalImage, setOriginalImage] = useState(null);
   const [processedImage, setProcessedImage] = useState(null);
@@ -202,6 +222,9 @@ function App() {
   const [fitMode, setFitMode] = useState(FIT_MODES.FIT);
   const [scanningProgress, setScanningProgress] = useState({ current: 0, total: 0 });
   const [errorMessage, setErrorMessage] = useState(null);
+  const [sourcePageCount, setSourcePageCount] = useState(0);
+  const [cropModalOpen, setCropModalOpen] = useState(false);
+  const [batchPrintImages, setBatchPrintImages] = useState(null);
 
   const {
     announcement,
@@ -214,10 +237,13 @@ function App() {
   } = useWorkbenchAccessibility(status);
 
   const statusRef = useRef(status);
-  const hasAnnouncedEngineReadyRef = useRef(false);
+  const dragDepthRef = useRef(0);
+  const pendingFileRef = useRef(null);
   const workerRef = useRef(null);
   const workerReadyPromiseRef = useRef(null);
   const workerInitFailedRef = useRef(false);
+  const modelInitRunIdRef = useRef(0);
+  const modelInitInFlightRef = useRef(false);
   const disableSimdRef = useRef(false);
   const modelAbortControllerRef = useRef(null);
   const rejectWorkerInitRef = useRef(null);
@@ -232,12 +258,19 @@ function App() {
   const processedImageSeqRef = useRef(0);
   const pendingPrintUrlsRef = useRef(new Map());
   const deferredRevokeUrlsRef = useRef(new Set());
+  const printImageRef = useRef(null);
+  const batchPrintImageRefs = useRef([]);
+  const isPreparingPrintRef = useRef(false);
+  const isMountedRef = useRef(true);
   const pdfDocRef = useRef(null);
   const fullPageCanvasCacheRef = useRef(new Map());
+  const modalPageUrlsRef = useRef(new Map());
   const pageThumbnailsRef = useRef([]);
   const thumbnailPromisesRef = useRef(new Map());
   const objectUrlsRef = useRef([]);
   const sourceImageRef = useRef(null);
+  const sourceTypeRef = useRef(null);
+  const cropModalTriggerRef = useRef(null);
   const activeCropRef = useRef(null);
   const rotationDegRef = useRef(0);
   const fitModeRef = useRef(FIT_MODES.FIT);
@@ -252,6 +285,8 @@ function App() {
   const croppedCacheRef = useRef(new Map());
   const resultsAccumulator = useRef([]);
   const pagesFinished = useRef(0);
+  const pageFailuresRef = useRef(0);
+  const lastWorkerErrorRef = useRef(null);
   const finalizeDetectionsRef = useRef(null);
   const hasManualThemeOverrideRef = useRef(false);
 
@@ -309,12 +344,18 @@ function App() {
     }
     fullPageCanvasCacheRef.current.clear();
 
+    for (const url of modalPageUrlsRef.current.values()) {
+      URL.revokeObjectURL(url);
+    }
+    modalPageUrlsRef.current.clear();
+
     for (const url of objectUrlsRef.current) {
       URL.revokeObjectURL(url);
     }
     objectUrlsRef.current = [];
 
     sourceImageRef.current = null;
+    sourceTypeRef.current = null;
     activeCropRef.current = null;
     pageThumbnailsRef.current = [];
     thumbnailPromisesRef.current.clear();
@@ -326,6 +367,8 @@ function App() {
     detectionIdCounterRef.current = 0;
     resultsAccumulator.current = [];
     pagesFinished.current = 0;
+    pageFailuresRef.current = 0;
+    lastWorkerErrorRef.current = null;
   }, []);
 
   const rejectPendingWorkerRequests = useCallback(() => {
@@ -361,10 +404,19 @@ function App() {
     let resolveInit;
     let rejectInit;
     let initSettled = false;
+    let initTimeoutId = null;
+
+    const clearInitTimeout = () => {
+      if (initTimeoutId !== null) {
+        clearTimeout(initTimeoutId);
+        initTimeoutId = null;
+      }
+    };
 
     const settleResolve = () => {
       if (!initSettled) {
         initSettled = true;
+        clearInitTimeout();
         if (rejectWorkerInitRef.current === settleReject) {
           rejectWorkerInitRef.current = null;
         }
@@ -375,6 +427,7 @@ function App() {
     const settleReject = (err) => {
       if (!initSettled) {
         initSettled = true;
+        clearInitTimeout();
         if (rejectWorkerInitRef.current === settleReject) {
           rejectWorkerInitRef.current = null;
         }
@@ -389,8 +442,22 @@ function App() {
       resolveInit = resolve;
       rejectInit = reject;
     });
-    // Prevent unhandled rejection if background warmup fails before an upload
+    // Prevent unhandled rejection if caller does not attach immediately
     initPromise.catch(() => {});
+
+    initTimeoutId = setTimeout(() => {
+      if (initSettled) return;
+      controller.abort();
+      if (workerRef.current === worker) {
+        worker.terminate();
+        workerRef.current = null;
+      }
+      settleReject(
+        createInitError(
+          'Timed out while initializing the label detection model.'
+        )
+      );
+    }, MODEL_STARTUP_TIMEOUT_MS);
 
     rejectWorkerInitRef.current = settleReject;
     workerReadyPromiseRef.current = initPromise;
@@ -399,19 +466,12 @@ function App() {
       const { type, requestId, payload, message, simdFailed } = e.data || {};
       if (type === 'init-success') {
         settleResolve();
-        if (!hasAnnouncedEngineReadyRef.current) {
-          hasAnnouncedEngineReadyRef.current = true;
-          if (statusRef.current === 'ready') {
-            announce(
-              'Label cropper ready. Drop or select a shipping label file.'
-            );
-          }
-        }
         return;
       }
       if (type === 'init-error') {
         if (simdFailed && !disableSimdRef.current) {
           disableSimdRef.current = true;
+          clearInitTimeout();
           if (rejectWorkerInitRef.current === settleReject) {
             rejectWorkerInitRef.current = null;
           }
@@ -484,12 +544,20 @@ function App() {
           finalizeDetectionsRef.current?.(isAppendingChunkRef.current);
         }
       } else {
+        const workerErr = new Error(message || 'Detection Error');
+        workerErr.isWorkerError = true;
+        if (isFatalWorkerError(workerErr)) {
+          workerErr.isFatalWorkerError = true;
+        }
+        pageFailuresRef.current += 1;
+        lastWorkerErrorRef.current = workerErr;
         pagesFinished.current += 1;
         setScanningProgress({
           current: pagesFinished.current,
           total: totalPagesRef.current
         });
         if (
+          !workerErr.isFatalWorkerError &&
           pending.sourceType === 'pdf' &&
           totalPagesRef.current > 1 &&
           pagesFinished.current < totalPagesRef.current
@@ -498,9 +566,10 @@ function App() {
             `Scanning page ${pagesFinished.current + 1} of ${totalPagesRef.current}.`
           );
         }
-        pending.reject(new Error(message || 'Detection Error'));
+        pending.reject(workerErr);
 
         if (
+          !workerErr.isFatalWorkerError &&
           pending.sourceType === 'pdf' &&
           pagesFinished.current >= totalPagesRef.current &&
           totalPagesRef.current > 0
@@ -511,11 +580,16 @@ function App() {
     };
 
     worker.onerror = () => {
+      const crashError = new Error(
+        'Label detection worker encountered an error.'
+      );
+      crashError.isWorkerError = true;
+      crashError.isFatalWorkerError = true;
       settleReject(
         createInitError('Label detection worker encountered an error.')
       );
       for (const pending of pendingWorkerRequestsRef.current.values()) {
-        pending.reject(new Error('Label detection worker encountered an error.'));
+        pending.reject(crashError);
       }
       pendingWorkerRequestsRef.current.clear();
     };
@@ -943,7 +1017,8 @@ function App() {
         setProcessedImage(cached.url);
       }
 
-      const existingThumb = pageThumbnailsRef.current[pageIndex];
+      const existingThumb =
+        pageThumbnailsRef.current[pageIndex] || detection.pageSrc;
       if (existingThumb) {
         setOriginalImage(existingThumb);
       } else if (thumbnailPromisesRef.current.has(pageIndex)) {
@@ -1040,7 +1115,19 @@ function App() {
         resultsAccumulator.current,
         sortModeRef.current
       );
-      if (sorted.length === 0) {
+      const outcome = resolvePdfCompletionOutcome({
+        totalPages: totalPagesRef.current,
+        detectionsCount: sorted.length,
+        failedPages: pageFailuresRef.current,
+        lastWorkerError: lastWorkerErrorRef.current
+      });
+      if (outcome.kind === 'worker-error') {
+        announce('');
+        setErrorMessage(outcome.error);
+        setStatus('error');
+        return;
+      }
+      if (outcome.kind === 'no-label') {
         announce('');
         setErrorMessage(
           pdfTotalPagesRef.current > scannedPageCountRef.current
@@ -1077,11 +1164,57 @@ function App() {
     finalizeDetectionsRef.current = finalizeDetections;
   }, [finalizeDetections]);
 
+  const startModelInitialization = useCallback(
+    async ({ force = false, focusOnReady = false } = {}) => {
+      if (!force && modelInitInFlightRef.current) {
+        return;
+      }
+
+      const initRunId = ++modelInitRunIdRef.current;
+      modelInitInFlightRef.current = true;
+      setErrorMessage(null);
+      setStatus('loading');
+
+      spawnWorker();
+      const readyPromise = workerReadyPromiseRef.current;
+
+      try {
+        if (readyPromise) {
+          await readyPromise;
+        }
+        if (modelInitRunIdRef.current !== initRunId) {
+          return;
+        }
+        modelInitInFlightRef.current = false;
+        if (focusOnReady) {
+          markUserReset();
+        }
+        setStatus('ready');
+      } catch (err) {
+        if (
+          err?.name === 'AbortError' ||
+          modelInitRunIdRef.current !== initRunId
+        ) {
+          return;
+        }
+        modelInitInFlightRef.current = false;
+        pendingFileRef.current = null;
+        setIntakeNotice(null);
+        announce('');
+        setErrorMessage(formatDetectorError(err));
+        setStatus('model-error');
+      }
+    },
+    [spawnWorker, markUserReset, announce]
+  );
+
   useEffect(() => {
     document.title = 'Crop This Label — 4×6 Thermal Label Cropper';
-    spawnWorker();
+    startModelInitialization({ force: true });
 
     return () => {
+      modelInitRunIdRef.current += 1;
+      modelInitInFlightRef.current = false;
       if (modelAbortControllerRef.current) {
         modelAbortControllerRef.current.abort();
         modelAbortControllerRef.current = null;
@@ -1096,7 +1229,11 @@ function App() {
       workerRef.current = null;
       workerReadyPromiseRef.current = null;
     };
-  }, [spawnWorker, rejectPendingWorkerRequests, releaseDocumentResources]);
+  }, [
+    startModelInitialization,
+    rejectPendingWorkerRequests,
+    releaseDocumentResources
+  ]);
 
   useEffect(() => {
     return () => {
@@ -1129,6 +1266,8 @@ function App() {
     setFitMode(FIT_MODES.FIT);
     setScanningProgress({ current: 0, total: 0 });
     setErrorMessage(null);
+    setSourcePageCount(0);
+    setCropModalOpen(false);
     rejectPendingWorkerRequests();
     releaseDocumentResources();
     if (fileInputRef.current) {
@@ -1143,6 +1282,8 @@ function App() {
 
   const reset = useCallback(() => {
     activeRunIdRef.current += 1;
+    pendingFileRef.current = null;
+    setIntakeNotice(null);
     clearWorkingState();
     setSourceFileName('Waiting for file');
     markUserReset();
@@ -1150,21 +1291,31 @@ function App() {
     announce('Workbench cleared. Ready for a new shipping label file.');
   }, [clearWorkingState, markUserReset, announce]);
 
-  const handleCancelProcessing = useCallback(() => {
+  const handleRetryModelLoad = useCallback(() => {
+    if (modelInitInFlightRef.current || statusRef.current === 'loading') {
+      return;
+    }
     activeRunIdRef.current += 1;
-    rejectPendingWorkerRequests();
-    spawnWorker();
     clearWorkingState();
     setSourceFileName('Waiting for file');
-    markUserReset();
-    setStatus('ready');
-    announce('Scanning cancelled. Ready for a new shipping label file.');
+    announce('Retrying label detector initialization.');
+    startModelInitialization({ focusOnReady: true });
+  }, [clearWorkingState, announce, startModelInitialization]);
+
+  const handleCancelProcessing = useCallback(() => {
+    activeRunIdRef.current += 1;
+    pendingFileRef.current = null;
+    setIntakeNotice(null);
+    rejectPendingWorkerRequests();
+    clearWorkingState();
+    setSourceFileName('Waiting for file');
+    announce('Scanning cancelled. Reloading label detector.');
+    startModelInitialization({ force: true, focusOnReady: true });
   }, [
     rejectPendingWorkerRequests,
-    spawnWorker,
     clearWorkingState,
-    markUserReset,
-    announce
+    announce,
+    startModelInitialization
   ]);
 
   const sendImageDataToWorker = useCallback(
@@ -1174,7 +1325,7 @@ function App() {
       }
 
       if (!workerRef.current || workerInitFailedRef.current) {
-        spawnWorker();
+        throw createInitError('AI session not initialized.');
       }
 
       const readyPromise = workerReadyPromiseRef.current;
@@ -1188,7 +1339,7 @@ function App() {
 
       const worker = workerRef.current;
       if (!worker) {
-        throw createAbortError();
+        throw createInitError('AI session not initialized.');
       }
 
       const requestId = ++requestIdCounterRef.current;
@@ -1217,7 +1368,7 @@ function App() {
         );
       });
     },
-    [spawnWorker]
+    []
   );
 
   const dispatchImageToWorker = useCallback(
@@ -1273,7 +1424,10 @@ function App() {
 
   const scanPdfPageRange = useCallback(
     async (pdf, startPage, endPage, runId) => {
+      const batchPageCount = Math.max(0, endPage - startPage + 1);
       const pagePromises = [];
+      let failedPageCount = 0;
+      let lastPageError = null;
 
       for (let i = startPage; i <= endPage; i++) {
         if (activeRunIdRef.current !== runId) throw createAbortError();
@@ -1334,9 +1488,11 @@ function App() {
           if (err?.name === 'AbortError' || activeRunIdRef.current !== runId) {
             throw createAbortError();
           }
-          if (err?.isInitError) {
+          if (isFatalWorkerError(err)) {
             throw err;
           }
+          failedPageCount += 1;
+          lastPageError = err;
           return null;
         });
         pagePromises.push(workerPromise);
@@ -1363,6 +1519,19 @@ function App() {
       }
 
       await Promise.all(pagePromises);
+      if (activeRunIdRef.current !== runId) {
+        throw createAbortError();
+      }
+      if (
+        resultsAccumulator.current.length === 0 &&
+        failedPageCount >= batchPageCount &&
+        batchPageCount > 0
+      ) {
+        throw (
+          lastPageError ||
+          Object.assign(new Error('Detection Error'), { isWorkerError: true })
+        );
+      }
     },
     [sendImageDataToWorker]
   );
@@ -1395,6 +1564,8 @@ function App() {
       pdfTotalPagesRef.current = docTotalPages;
       scannedPageCountRef.current = 0;
       isAppendingChunkRef.current = false;
+      sourceTypeRef.current = 'pdf';
+      setSourcePageCount(docTotalPages);
       setPdfTotalPages(docTotalPages);
       setScannedPageCount(0);
 
@@ -1446,7 +1617,7 @@ function App() {
 
   const processFile = useCallback(
     async (uploadedFile) => {
-      if (!uploadedFile || status === 'loading' || status === 'processing') return;
+      if (!uploadedFile || isUploadBlockedStatus(status)) return;
 
       const validation = validateUploadedFile(uploadedFile);
       if (!validation.ok) {
@@ -1478,6 +1649,8 @@ function App() {
           const imageUrl = URL.createObjectURL(uploadedFile);
           objectUrlsRef.current.push(imageUrl);
           totalPagesRef.current = 1;
+          sourceTypeRef.current = 'image';
+          setSourcePageCount(1);
           pageThumbnailsRef.current = [imageUrl];
           setOriginalImage(imageUrl);
           setScanningProgress({ current: 0, total: 1 });
@@ -1492,19 +1665,73 @@ function App() {
         clearWorkingState();
         announce('');
         setSourceFileName(uploadedFile.name || 'Pasted Image');
-        setErrorMessage({
-          title: 'Could not process file',
-          detail:
-            err?.message ||
-            'Please check that you uploaded a valid shipping label PDF or screenshot and try again.'
-        });
+        setErrorMessage(formatDetectorError(err));
         setStatus('error');
       }
     },
     [status, clearWorkingState, processPdf, dispatchImageToWorker, announce]
   );
+  const handleIncomingFiles = useCallback(
+    (files) => {
+      if (!files || files.length === 0) return;
+      const currentStatus = statusRef.current;
+
+      if (currentStatus === 'model-error') {
+        return;
+      }
+
+      if (currentStatus === 'processing') {
+        setIntakeNotice({ kind: 'busy', message: BUSY_DROP_NOTICE });
+        announce(BUSY_DROP_NOTICE);
+        return;
+      }
+
+      const primaryFile = files[0];
+
+      if (currentStatus === 'loading') {
+        pendingFileRef.current = primaryFile;
+        if (files.length > 1) {
+          const msg = buildMultiFileNotice(files.length, { queued: true });
+          setIntakeNotice({ kind: 'multi-file', message: msg });
+          announce(msg);
+        } else {
+          setIntakeNotice(null);
+          announce(
+            'File queued. It will start cropping automatically once the label detector finishes loading.'
+          );
+        }
+        return;
+      }
+
+      if (files.length > 1) {
+        const msg = buildMultiFileNotice(files.length);
+        setIntakeNotice({ kind: 'multi-file', message: msg });
+      } else {
+        setIntakeNotice(null);
+      }
+
+      processFile(primaryFile);
+    },
+    [processFile, announce]
+  );
+
+  useEffect(() => {
+    if (status === 'ready' && pendingFileRef.current) {
+      const queuedFile = pendingFileRef.current;
+      pendingFileRef.current = null;
+      processFile(queuedFile);
+    }
+  }, [status, processFile]);
+
+  useEffect(() => {
+    if (status !== 'processing') {
+      setIntakeNotice((prev) => (prev?.kind === 'busy' ? null : prev));
+    }
+  }, [status]);
+
   useEffect(() => {
     const handlePaste = (e) => {
+      if (isUploadBlockedStatus(status)) return;
       const items = e.clipboardData?.items;
       if (!items) return;
       for (const item of items) {
@@ -1512,7 +1739,7 @@ function App() {
           const blob = item.getAsFile();
           if (blob) {
             e.preventDefault();
-            processFile(blob);
+            handleIncomingFiles([blob]);
             break;
           }
         }
@@ -1520,30 +1747,84 @@ function App() {
     };
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
-  }, [processFile]);
+  }, [status, handleIncomingFiles]);
+
+  useEffect(() => {
+    const resetDragState = () => {
+      dragDepthRef.current = 0;
+      setIsDragging(false);
+    };
+
+    const handleWindowDragEnter = (e) => {
+      if (!hasFileDragPayload(e.dataTransfer)) return;
+      e.preventDefault();
+      if (statusRef.current === 'model-error') return;
+      dragDepthRef.current += 1;
+      setIsDragging(true);
+    };
+
+    const handleWindowDragOver = (e) => {
+      if (!hasFileDragPayload(e.dataTransfer)) return;
+      e.preventDefault();
+      if (e.dataTransfer) {
+        try {
+          e.dataTransfer.dropEffect =
+            statusRef.current === 'model-error' ? 'none' : 'copy';
+        } catch {
+          // Ignore read-only dropEffect in synthetic events
+        }
+      }
+    };
+
+    const handleWindowDragLeave = (e) => {
+      if (!hasFileDragPayload(e.dataTransfer) && dragDepthRef.current === 0) {
+        return;
+      }
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) {
+        setIsDragging(false);
+      }
+    };
+
+    const handleWindowDrop = (e) => {
+      const files = extractDroppedFiles(e.dataTransfer);
+      const isFileDrop = files.length > 0 || hasFileDragPayload(e.dataTransfer);
+      resetDragState();
+      if (!isFileDrop) return;
+      e.preventDefault();
+      if (statusRef.current === 'model-error') return;
+      if (files.length > 0) {
+        handleIncomingFiles(files);
+      }
+    };
+
+    const handleWindowKeyDown = (e) => {
+      if (e.key === 'Escape' && dragDepthRef.current > 0) {
+        resetDragState();
+      }
+    };
+
+    window.addEventListener('dragenter', handleWindowDragEnter);
+    window.addEventListener('dragover', handleWindowDragOver);
+    window.addEventListener('dragleave', handleWindowDragLeave);
+    window.addEventListener('drop', handleWindowDrop);
+    window.addEventListener('blur', resetDragState);
+    window.addEventListener('keydown', handleWindowKeyDown);
+
+    return () => {
+      window.removeEventListener('dragenter', handleWindowDragEnter);
+      window.removeEventListener('dragover', handleWindowDragOver);
+      window.removeEventListener('dragleave', handleWindowDragLeave);
+      window.removeEventListener('drop', handleWindowDrop);
+      window.removeEventListener('blur', resetDragState);
+      window.removeEventListener('keydown', handleWindowKeyDown);
+    };
+  }, [handleIncomingFiles]);
 
   const handleFileUpload = (e) => {
-    const file = e.target.files?.[0];
-    if (file) processFile(file);
-  };
-
-  const handleDragOver = (e) => {
-    e.preventDefault();
-    if (status !== 'loading' && status !== 'processing') {
-      setIsDragging(true);
-    }
-  };
-
-  const handleDragLeave = (e) => {
-    e.preventDefault();
-    setIsDragging(false);
-  };
-
-  const handleDrop = (e) => {
-    e.preventDefault();
-    setIsDragging(false);
-    const file = e.dataTransfer?.files?.[0];
-    if (file) processFile(file);
+    if (isUploadBlockedStatus(status)) return;
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    if (files.length > 0) handleIncomingFiles(files);
   };
 
   const rerenderActiveCrop = useCallback(
@@ -1649,175 +1930,173 @@ function App() {
     );
   };
 
-  const pinBlobUrlForPrint = useCallback((url) => {
-    if (!url || !url.startsWith('blob:')) return () => {};
+  const pinPrintUrl = useCallback((url) => {
+    if (!url || !url.startsWith('blob:')) return;
     const nextCount = (pendingPrintUrlsRef.current.get(url) || 0) + 1;
     pendingPrintUrlsRef.current.set(url, nextCount);
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      const prevCount = pendingPrintUrlsRef.current.get(url) || 0;
-      if (prevCount <= 1) {
-        pendingPrintUrlsRef.current.delete(url);
-        if (deferredRevokeUrlsRef.current.has(url)) {
-          deferredRevokeUrlsRef.current.delete(url);
-          URL.revokeObjectURL(url);
-        }
-      } else {
-        pendingPrintUrlsRef.current.set(url, prevCount - 1);
-      }
-    };
   }, []);
 
-  const readPrintTheme = () => {
-    const styles = getComputedStyle(document.documentElement);
-    const readToken = (name) =>
-      styles.getPropertyValue(['', '', name].join('-')).trim();
-    return {
-      lang: document.documentElement.lang || 'en',
-      bg: readToken('background') || 'white',
-      ink: readToken('neutral-12') || 'black',
-      shadow: readToken('shadow-ui') || 'none'
+  const releasePrintUrl = useCallback((url) => {
+    if (!url || !url.startsWith('blob:')) return;
+    const prevCount = pendingPrintUrlsRef.current.get(url) || 0;
+    if (prevCount <= 1) {
+      pendingPrintUrlsRef.current.delete(url);
+      if (deferredRevokeUrlsRef.current.has(url)) {
+        deferredRevokeUrlsRef.current.delete(url);
+        URL.revokeObjectURL(url);
+      }
+    } else {
+      pendingPrintUrlsRef.current.set(url, prevCount - 1);
+    }
+  }, []);
+
+  const releaseAllPrintPins = useCallback(() => {
+    for (const url of Array.from(pendingPrintUrlsRef.current.keys())) {
+      pendingPrintUrlsRef.current.delete(url);
+      if (deferredRevokeUrlsRef.current.has(url)) {
+        deferredRevokeUrlsRef.current.delete(url);
+        URL.revokeObjectURL(url);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    const handleAfterPrint = () => {
+      document.documentElement.removeAttribute(PRINT_ACTIVE_ATTR);
+      setBatchPrintImages(null);
+      batchPrintImageRefs.current = [];
+      releaseAllPrintPins();
     };
-  };
-  const handlePrint = () => {
-    if (!processedImage) return;
-    const printUrl = processedImage;
-    const pw = window.open('', '_blank');
-    if (!pw) {
-      alert('Allow popups to print.');
+    window.addEventListener('afterprint', handleAfterPrint);
+    return () => {
+      isMountedRef.current = false;
+      window.removeEventListener('afterprint', handleAfterPrint);
+      document.documentElement.removeAttribute(PRINT_ACTIVE_ATTR);
+      releaseAllPrintPins();
+    };
+  }, [releaseAllPrintPins]);
+
+  const handlePrint = async () => {
+    if (status !== 'success' || !processedImage || isPreparingPrintRef.current) {
       return;
     }
 
-    const releasePrintPin = pinBlobUrlForPrint(printUrl);
-    const { lang, bg, ink, shadow } = readPrintTheme();
-    const doc = pw.document;
-    doc.open();
-    doc.write(buildPrintDocumentHtml({ lang, bg, ink, shadow }));
-    doc.close();
+    const printUrl = processedImage;
+    isPreparingPrintRef.current = true;
+    setBatchPrintImages(null);
+    batchPrintImageRefs.current = [];
+    pinPrintUrl(printUrl);
 
-    const img = doc.createElement('img');
-    img.alt = '4x6 Thermal Label';
-    img.addEventListener(
-      'load',
-      () => {
-        pw.setTimeout(() => {
-          pw.print();
-          releasePrintPin();
-          pw.close();
-        }, 400);
-      },
-      { once: true }
-    );
-    img.addEventListener('error', releasePrintPin, { once: true });
-    pw.addEventListener('pagehide', releasePrintPin, { once: true });
-    pw.addEventListener('beforeunload', releasePrintPin, { once: true });
-    img.src = printUrl;
-    doc.body.appendChild(img);
+    try {
+      const ready = await waitForImageReady(printImageRef.current);
+      if (
+        !ready ||
+        !isMountedRef.current ||
+        processedImageUrlRef.current !== printUrl
+      ) {
+        releasePrintUrl(printUrl);
+        return;
+      }
 
-    if (activeLabelIdRef.current) {
-      updateLabelState(activeLabelIdRef.current, { printed: true });
+      if (activeLabelIdRef.current) {
+        updateLabelState(activeLabelIdRef.current, { printed: true });
+      }
+
+      document.documentElement.setAttribute(PRINT_ACTIVE_ATTR, 'true');
+      isPreparingPrintRef.current = false;
+      window.print();
+    } catch {
+      document.documentElement.removeAttribute(PRINT_ACTIVE_ATTR);
+      releasePrintUrl(printUrl);
+    } finally {
+      isPreparingPrintRef.current = false;
     }
   };
 
   const handlePrintAll = async () => {
-    if (allDetections.length === 0 || isBatchExporting) return;
-    const pw = window.open('', '_blank');
-    if (!pw) {
-      alert('Allow popups to print.');
+    if (
+      status !== 'success' ||
+      allDetections.length === 0 ||
+      isBatchExporting ||
+      isPreparingPrintRef.current
+    ) {
       return;
     }
 
     const runId = activeRunIdRef.current;
-    const isStale = () => activeRunIdRef.current !== runId;
-    const { lang, bg, ink, shadow } = readPrintTheme();
-    const doc = pw.document;
-    doc.open();
-    doc.write(
-      buildPrintDocumentHtml({
-        lang,
-        title: `Crop This Label · Print All (${allDetections.length} Labels)`,
-        bg,
-        ink,
-        shadow
-      })
-    );
-    doc.close();
+    const isStale = () =>
+      activeRunIdRef.current !== runId || !isMountedRef.current;
 
-    const loadingNote = doc.createElement('p');
-    loadingNote.textContent = `Preparing ${allDetections.length} thermal labels for printing...`;
-    loadingNote.style.fontFamily = 'monospace';
-    doc.body.appendChild(loadingNote);
-
+    isPreparingPrintRef.current = true;
     setIsBatchExporting(true);
-    const releasePins = [];
-    const releaseAllPins = () => {
-      while (releasePins.length > 0) {
-        const fn = releasePins.pop();
-        fn();
-      }
-    };
-    pw.addEventListener('pagehide', releaseAllPins, { once: true });
-    pw.addEventListener('beforeunload', releaseAllPins, { once: true });
+    const pinnedUrls = [];
 
     try {
       const renderedEntries = [];
       for (let i = 0; i < allDetections.length; i++) {
-        if (isStale() || pw.closed) {
-          releaseAllPins();
+        if (isStale()) {
+          pinnedUrls.forEach(releasePrintUrl);
           return;
         }
         const cand = allDetections[i];
         const savedRot = labelStateByIdRef.current[cand.id]?.rotationDeg || 0;
         const url = await renderDetectionBlobUrl(cand, savedRot, isStale);
         if (url) {
-          releasePins.push(pinBlobUrlForPrint(url));
-          renderedEntries.push({ cand, idx: i, url });
+          pinPrintUrl(url);
+          pinnedUrls.push(url);
+          renderedEntries.push({
+            id: cand.id || `${cand.pageNum || 1}-${i}`,
+            src: url,
+            alt: `4x6 Thermal Label #${i + 1} (Page ${cand.pageNum || 1})`,
+            candId: cand.id
+          });
         }
       }
 
-      if (isStale() || pw.closed || renderedEntries.length === 0) {
-        releaseAllPins();
-        if (!pw.closed) pw.close();
+      if (isStale() || renderedEntries.length === 0) {
+        pinnedUrls.forEach(releasePrintUrl);
         return;
       }
 
-      loadingNote.remove();
+      batchPrintImageRefs.current = new Array(renderedEntries.length);
+      setBatchPrintImages(renderedEntries);
 
-      const loadPromises = renderedEntries.map(({ cand, idx, url }) => {
-        const pageDiv = doc.createElement('div');
-        pageDiv.className = 'print-page';
-        const img = doc.createElement('img');
-        img.alt = `4x6 Thermal Label #${idx + 1} (Page ${cand.pageNum || 1})`;
-        const loadPromise = new Promise((resolve) => {
-          img.addEventListener('load', resolve, { once: true });
-          img.addEventListener('error', resolve, { once: true });
-        });
-        img.src = url;
-        pageDiv.appendChild(img);
-        doc.body.appendChild(pageDiv);
-        return loadPromise;
-      });
+      await new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve))
+      );
 
-      await Promise.all(loadPromises);
-      if (isStale() || pw.closed) {
-        releaseAllPins();
+      if (isStale()) {
+        setBatchPrintImages(null);
+        pinnedUrls.forEach(releasePrintUrl);
+        return;
+      }
+
+      const readyResults = await Promise.all(
+        batchPrintImageRefs.current.map((imgEl) => waitForImageReady(imgEl))
+      );
+
+      if (isStale() || readyResults.some((ready) => !ready)) {
+        setBatchPrintImages(null);
+        pinnedUrls.forEach(releasePrintUrl);
         return;
       }
 
       markLabelsState(
-        renderedEntries.map(({ cand }) => cand.id),
+        renderedEntries.map(({ candId }) => candId).filter(Boolean),
         { printed: true }
       );
       announce(`Prepared ${renderedEntries.length} labels for printing.`);
 
-      pw.setTimeout(() => {
-        pw.print();
-        releaseAllPins();
-        pw.close();
-      }, 400);
+      document.documentElement.setAttribute(PRINT_ACTIVE_ATTR, 'true');
+      isPreparingPrintRef.current = false;
+      window.print();
+    } catch {
+      document.documentElement.removeAttribute(PRINT_ACTIVE_ATTR);
+      setBatchPrintImages(null);
+      pinnedUrls.forEach(releasePrintUrl);
     } finally {
+      isPreparingPrintRef.current = false;
       setIsBatchExporting(false);
     }
   };
@@ -1900,6 +2179,139 @@ function App() {
       }`
     : `4" × 6" · ${fitModeLabel} · ${rotationDeg > 0 ? `ROTATED ${rotationDeg}°` : 'READY TO PRINT'}`;
 
+  const loadModalPage = useCallback(
+    async (pageIndex) => {
+      const runId = activeRunIdRef.current;
+      const isStale = () => activeRunIdRef.current !== runId;
+
+      if (sourceTypeRef.current === 'pdf' && pdfDocRef.current) {
+        const fullCanvas = await renderFullResPdfPage(pageIndex, isStale);
+        if (!fullCanvas || isStale()) return null;
+
+        let src = modalPageUrlsRef.current.get(pageIndex);
+        if (!src) {
+          src = await canvasToObjectUrl(fullCanvas, 'image/jpeg', 0.92);
+          if (isStale()) {
+            URL.revokeObjectURL(src);
+            return null;
+          }
+          modalPageUrlsRef.current.set(pageIndex, src);
+        }
+        return {
+          src,
+          width: fullCanvas.width,
+          height: fullCanvas.height
+        };
+      }
+
+      if (sourceImageRef.current) {
+        const img = sourceImageRef.current;
+        const src = pageThumbnailsRef.current[0] || img.src;
+        return {
+          src,
+          width: img.naturalWidth || img.width,
+          height: img.naturalHeight || img.height
+        };
+      }
+
+      return null;
+    },
+    [renderFullResPdfPage]
+  );
+
+  const openManualCropModal = useCallback((triggerEl = null) => {
+    cropModalTriggerRef.current = triggerEl || document.activeElement;
+    setCropModalOpen(true);
+  }, []);
+
+  const closeManualCropModal = useCallback(() => {
+    setCropModalOpen(false);
+    const trigger = cropModalTriggerRef.current;
+    cropModalTriggerRef.current = null;
+    requestAnimationFrame(() => {
+      if (trigger && typeof trigger.focus === 'function' && trigger.isConnected) {
+        trigger.focus();
+      }
+    });
+  }, []);
+
+  const handleApplyManualCrop = useCallback(
+    ({
+      boundingBox,
+      pageSrc,
+      pageIndex,
+      pageNum,
+      pageTotal,
+      pageWidth,
+      pageHeight
+    }) => {
+      const wasError = statusRef.current === 'error';
+      const currentSourceType =
+        sourceTypeRef.current || (pdfDocRef.current ? 'pdf' : 'image');
+
+      setCropModalOpen(false);
+
+      if (wasError || allDetections.length === 0) {
+        const manualDetection = {
+          boundingBox,
+          confidence: 1,
+          pageSrc,
+          pageIndex,
+          pageNum,
+          pageTotal: pageTotal || totalPagesRef.current || 1,
+          pageWidth,
+          pageHeight,
+          sourceType: currentSourceType,
+          isManual: true,
+          label: 'Manual Crop'
+        };
+        resultsAccumulator.current = [manualDetection];
+        setAllDetections([manualDetection]);
+        applyCrop(manualDetection, 0);
+        announce('Manual crop applied. Ready to print or download.');
+        cropModalTriggerRef.current = null;
+        requestAnimationFrame(() => {
+          successHeadingRef.current?.focus();
+        });
+      } else {
+        const idx =
+          detectionIndex >= 0 && detectionIndex < allDetections.length
+            ? detectionIndex
+            : 0;
+        const existing = allDetections[idx];
+        const updated = {
+          ...existing,
+          boundingBox,
+          pageSrc,
+          pageIndex,
+          pageNum,
+          pageTotal: pageTotal || existing.pageTotal || totalPagesRef.current || 1,
+          pageWidth,
+          pageHeight,
+          sourceType: existing.sourceType || currentSourceType,
+          isManual: true
+        };
+        const nextDetections = allDetections.map((item, i) =>
+          i === idx ? updated : item
+        );
+        resultsAccumulator.current = nextDetections;
+        setAllDetections(nextDetections);
+        applyCrop(updated, idx);
+        announce(
+          `Crop updated for Label #${idx + 1}, page ${pageNum} of ${updated.pageTotal}. Ready to print or download.`
+        );
+        const trigger = cropModalTriggerRef.current;
+        cropModalTriggerRef.current = null;
+        requestAnimationFrame(() => {
+          if (trigger && typeof trigger.focus === 'function' && trigger.isConnected) {
+            trigger.focus();
+          }
+        });
+      }
+    },
+    [allDetections, detectionIndex, applyCrop, announce, successHeadingRef]
+  );
+
   useEffect(() => {
     candidateOptionRefs.current.length = allDetections.length;
   }, [allDetections.length]);
@@ -1939,8 +2351,16 @@ function App() {
     },
     [allDetections, activeDetectionIndex, applyCrop, announce]
   );
+  const intakeMeta =
+    status === 'model-error'
+      ? 'Detector offline'
+      : status === 'loading'
+        ? 'Loading detector...'
+        : sourceFileName;
+
   return (
-    <div className="workbench-page" data-state={status}>
+    <>
+      <div className="workbench-page" data-state={status}>
       <div
         className="sr-only"
         role="status"
@@ -2005,7 +2425,8 @@ function App() {
           className="zone-intake"
           titleId="zoneIntakeTitle"
           title="STEP 1 · SOURCE DOCUMENT"
-          meta={sourceFileName}
+          meta={intakeMeta}
+          metaTitle={intakeMeta}
         >
           <div className="intake-body">
             <input
@@ -2013,9 +2434,35 @@ function App() {
               type="file"
               accept=".pdf,image/png,image/jpeg,image/webp"
               onChange={handleFileUpload}
-              disabled={status === 'loading' || status === 'processing'}
+              disabled={isUploadBlockedStatus(status)}
               style={{ display: 'none' }}
             />
+
+            <IntakeNotice
+              notice={intakeNotice}
+              onDismiss={() => setIntakeNotice(null)}
+            />
+
+            {status === 'model-error' && (
+              <div className="error-callout" role="alert">
+                <h3 ref={errorHeadingRef} tabIndex={-1}>
+                  {errorMessage?.title || MODEL_LOAD_ERROR_MESSAGE.title}
+                </h3>
+                <p>
+                  {errorMessage?.detail || MODEL_LOAD_ERROR_MESSAGE.detail}
+                </p>
+                <div className="source-actions-row">
+                  <button
+                    type="button"
+                    className="kraft-btn"
+                    onClick={handleRetryModelLoad}
+                  >
+                    <RefreshCw size={14} aria-hidden="true" />
+                    <span>Retry Loading Model</span>
+                  </button>
+                </div>
+              </div>
+            )}
 
             {(status === 'loading' || status === 'ready') && (
               <>
@@ -2024,9 +2471,6 @@ function App() {
                   isDragging={isDragging}
                   triggerRef={dropzoneRef}
                   onBrowse={() => fileInputRef.current?.click()}
-                  onDragOver={handleDragOver}
-                  onDragLeave={handleDragLeave}
-                  onDrop={handleDrop}
                 />
 
                 <p className="progressive-hint">
@@ -2083,7 +2527,13 @@ function App() {
             {status === 'success' && (
               <>
                 <div className="source-sheet-preview">
-                  <div className="sheet-thumb">
+                  <button
+                    type="button"
+                    className="sheet-thumb sheet-thumb-btn"
+                    onClick={(e) => openManualCropModal(e.currentTarget)}
+                    aria-label="Adjust crop on source document"
+                    title="Click to adjust crop"
+                  >
                     {originalImage && (
                       <img
                         src={originalImage}
@@ -2112,7 +2562,7 @@ function App() {
                         Label #{activeDetectionIndex + 1}
                       </span>
                     )}
-                  </div>
+                  </button>
                   <div className="source-summary">
                     <h3 ref={successHeadingRef} tabIndex={-1}>
                       {allDetections.length}{' '}
@@ -2125,6 +2575,14 @@ function App() {
                       Cropped, auto-oriented, and sized for a 4×6 thermal printer.
                     </p>
                     <div className="source-actions-row">
+                      <button
+                        type="button"
+                        className="kraft-btn"
+                        onClick={(e) => openManualCropModal(e.currentTarget)}
+                      >
+                        <Crop size={14} aria-hidden="true" />
+                        <span>Adjust Crop</span>
+                      </button>
                       <button
                         type="button"
                         className="kraft-btn"
@@ -2271,14 +2729,16 @@ function App() {
                             ) : (
                               <span
                                 className={
-                                  isBestMatch
+                                  cand.isManual || isBestMatch
                                     ? 'cand-score-pill'
                                     : 'cand-score-pill cand-score-pill-neutral'
                                 }
                               >
-                                {isBestMatch
-                                  ? `Best Match · ${Math.round(cand.confidence * 100)}%`
-                                  : `${Math.round(cand.confidence * 100)}% Match`}
+                                {cand.isManual
+                                  ? 'Manual Crop'
+                                  : isBestMatch
+                                    ? `Best Match · ${Math.round(cand.confidence * 100)}%`
+                                    : `${Math.round(cand.confidence * 100)}% Match`}
                               </span>
                             )}
                           </div>
@@ -2309,6 +2769,26 @@ function App() {
                           ? 'Scanning…'
                           : `Scan Next ${PDF_PAGE_BATCH_SIZE} Pages`}
                       </span>
+                    </button>
+                  )}
+                  {sourcePageCount > 0 && (
+                    <button
+                      type="button"
+                      className="kraft-btn-primary"
+                      onClick={(e) => openManualCropModal(e.currentTarget)}
+                    >
+                      <Crop size={15} aria-hidden="true" />
+                      <span>Crop Manually</span>
+                    </button>
+                  )}
+                  {errorMessage?.canReloadModel && (
+                    <button
+                      type="button"
+                      className="kraft-btn"
+                      onClick={handleRetryModelLoad}
+                    >
+                      <RefreshCw size={14} aria-hidden="true" />
+                      <span>Retry Loading Model</span>
                     </button>
                   )}
                   <button
@@ -2518,7 +2998,48 @@ function App() {
           </div>
         </WorkbenchSection>
       </main>
-    </div>
+        <GlobalDropOverlay isOpen={isDragging} status={status} />
+
+        {cropModalOpen && (
+          <ManualCropModal
+            pageTotal={Math.max(1, sourcePageCount)}
+            initialPageIndex={
+              status === 'success' && activeCand ? activeCand.pageIndex ?? 0 : 0
+            }
+            initialDetection={status === 'success' ? activeCand : null}
+            loadPage={loadModalPage}
+            onCancel={closeManualCropModal}
+            onApply={handleApplyManualCrop}
+          />
+        )}
+      </div>
+
+      {status === 'success' && (batchPrintImages?.length > 0 || processedImage) && (
+        <div className="print-sheet" aria-hidden="true">
+          {batchPrintImages?.length > 0 ? (
+            batchPrintImages.map((entry, idx) => (
+              <div key={entry.id || idx} className="print-page">
+                <img
+                  ref={(el) => {
+                    batchPrintImageRefs.current[idx] = el;
+                  }}
+                  src={entry.src}
+                  alt={entry.alt}
+                  className="print-sheet-img"
+                />
+              </div>
+            ))
+          ) : (
+            <img
+              ref={printImageRef}
+              src={processedImage}
+              alt="Cropped 4x6 thermal shipping label"
+              className="print-sheet-img"
+            />
+          )}
+        </div>
+      )}
+    </>
   );
 }
 

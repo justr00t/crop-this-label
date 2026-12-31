@@ -12,7 +12,6 @@ import {
   buildLabelFilename,
   getBatchProgressSummary
 } from '../src/utils/batchWorkflow.js';
-import { buildPrintDocumentHtml } from '../src/utils/printDocument.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -99,11 +98,15 @@ test('getBatchProgressSummary counts printed and saved labels accurately', () =>
   });
 });
 
-test('buildPrintDocumentHtml includes multi-page 4x6 CSS page breaks', () => {
-  const html = buildPrintDocumentHtml();
-  assert.match(html, /\.print-page\{[^}]*width:4in;height:6in/);
-  assert.match(html, /page-break-after:always;break-after:page/);
-  assert.match(html, /\.print-page:last-child\{page-break-after:auto;break-after:auto\}/);
+test('App.css includes multi-page 4x6 CSS page breaks for same-document batch printing', () => {
+  const appCss = fs.readFileSync(path.join(repoRoot, 'src/App.css'), 'utf8');
+  const printBlock = appCss.slice(appCss.indexOf('@media print'));
+  assert.match(printBlock, /\.print-page\s*\{[^}]*width:\s*4in;[^}]*height:\s*6in;/);
+  assert.match(printBlock, /page-break-after:\s*always;\s*break-after:\s*page;/);
+  assert.match(
+    printBlock,
+    /\.print-page:last-child\s*\{\s*page-break-after:\s*auto;\s*break-after:\s*auto;\s*\}/
+  );
 });
 
 test('index.html FAQ mentions chunked 20-page scanning for large PDFs', () => {

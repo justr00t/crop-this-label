@@ -3,6 +3,7 @@ export function WorkbenchSection({
   titleId,
   title,
   meta,
+  metaTitle,
   children
 }) {
   return (
@@ -11,7 +12,11 @@ export function WorkbenchSection({
         <h2 className="zone-title" id={titleId}>
           {title}
         </h2>
-        {meta != null && <span className="zone-meta">{meta}</span>}
+        {meta != null && (
+          <span className="zone-meta" title={metaTitle}>
+            {meta}
+          </span>
+        )}
       </div>
       {children}
     </section>

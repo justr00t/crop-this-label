@@ -37,7 +37,7 @@ export function resolveFocusTargetKey({
     return null;
   }
 
-  if (nextStatus === 'error') {
+  if (nextStatus === 'error' || nextStatus === 'model-error') {
     if (
       prevStatus === 'processing' ||
       prevStatus === 'ready' ||
@@ -53,6 +53,7 @@ export function resolveFocusTargetKey({
       userInitiatedReset &&
       (prevStatus === 'success' ||
         prevStatus === 'error' ||
+        prevStatus === 'model-error' ||
         prevStatus === 'processing')
     ) {
       return 'dropzone';
