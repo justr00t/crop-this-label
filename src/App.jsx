@@ -411,7 +411,6 @@ function App() {
 
           const canvas = document.createElement('canvas');
           let imageData;
-          let effectivePageSrc = imageSrc;
           try {
             canvas.width = bounded.width;
             canvas.height = bounded.height;
@@ -422,7 +421,7 @@ function App() {
             ctx.drawImage(img, 0, 0, bounded.width, bounded.height);
             imageData = ctx.getImageData(0, 0, bounded.width, bounded.height);
             if (bounded.scale < 1) {
-              effectivePageSrc = canvas.toDataURL('image/png');
+              const effectivePageSrc = canvas.toDataURL('image/png');
               pageImagesRef.current[pageIndex] = effectivePageSrc;
               if (pageIndex === 0) {
                 setOriginalImage(effectivePageSrc);
