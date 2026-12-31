@@ -36,8 +36,8 @@ export function buildPrintDocumentHtml({
   const safeShadow = sanitizeStyleValue(shadow, 'none');
 
   const css =
-    `@media print{@page{size:4in 6in;margin:0}body{margin:0;padding:0;background:transparent}img{width:100%;height:100%;object-fit:contain;display:block;border:0;box-shadow:none}}` +
-    `@media screen{body{margin:0;padding:24px;background:${safeBg};color:${safeInk};display:flex;justify-content:center;align-items:center;min-height:100vh;box-sizing:border-box}img{max-height:88vh;width:auto;border:2px solid ${safeInk};box-shadow:${safeShadow};display:block}}`;
+    `@media print{@page{size:4in 6in;margin:0}body{margin:0;padding:0;background:transparent}.print-page{width:4in;height:6in;margin:0;padding:0;page-break-after:always;break-after:page;display:flex;align-items:center;justify-content:center}.print-page:last-child{page-break-after:auto;break-after:auto}img{width:100%;height:100%;object-fit:contain;display:block;border:0;box-shadow:none}}` +
+    `@media screen{body{margin:0;padding:24px;background:${safeBg};color:${safeInk};display:flex;flex-direction:column;justify-content:center;align-items:center;gap:24px;min-height:100vh;box-sizing:border-box}.print-page{display:flex;justify-content:center;align-items:center}img{max-height:88vh;width:auto;border:2px solid ${safeInk};box-shadow:${safeShadow};display:block}}`;
 
   return `<!doctype html><html lang="${safeLang}"><head><meta charset="utf-8"><title>${safeTitle}</title><style>${css}</style></head><body></body></html>`;
 }
