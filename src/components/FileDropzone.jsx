@@ -1,5 +1,6 @@
 import { useId } from 'react';
 import { Upload } from 'lucide-react';
+import { getDropzoneSubcopy } from '../utils/platformCopy';
 
 export function FileDropzone({
   status = 'ready',
@@ -60,7 +61,7 @@ export function FileDropzone({
       <p id={descriptionId} className="dropzone-subcopy">
         {isLoading
           ? 'Loading the on-device label detection model · Upload will unlock automatically'
-          : 'Or click to browse · Press Ctrl+V to paste from clipboard · Multi-page PDF, PNG, JPG, WEBP'}
+          : getDropzoneSubcopy()}
       </p>
       <button
         ref={triggerRef}
@@ -82,7 +83,6 @@ export function FileDropzone({
         <li>[PNG]</li>
         <li>[JPG]</li>
         <li>[WEBP]</li>
-        <li>[CTRL+V PASTE]</li>
       </ul>
     </div>
   );

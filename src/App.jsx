@@ -7,6 +7,7 @@ import {
   Printer,
   Download,
   Coffee,
+  ShieldCheck,
   Sun,
   Moon,
   X
@@ -1277,6 +1278,11 @@ function App() {
             </div>
           </div>
 
+          <span className="wasm-pill">
+            <ShieldCheck size={14} aria-hidden="true" />
+            <span>Local Processing · Files never leave your browser</span>
+          </span>
+
           <div className="masthead-actions">
             <button
               type="button"
@@ -1433,7 +1439,7 @@ function App() {
                       found
                     </h3>
                     <p>
-                      Cropped, straightened, and sized for a 4×6 thermal printer.
+                      Cropped, auto-oriented, and sized for a 4×6 thermal printer.
                     </p>
                     <div className="source-actions-row">
                       <button
@@ -1493,7 +1499,7 @@ function App() {
                         </div>
                         <span className="cand-score-pill">
                           {idx === 0
-                            ? 'Best Match'
+                            ? `Best Match · ${Math.round(cand.confidence * 100)}%`
                             : `${Math.round(cand.confidence * 100)}% Match`}
                         </span>
                       </button>
