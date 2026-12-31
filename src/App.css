@@ -1,4 +1,3 @@
-/* <style> */
 /* ==========================================================================
    KRAFT PRESS WORKBENCH COMPONENT STYLES (src/App.css)
    100% token-driven via var(--*) from src/index.css · zero raw color literals
@@ -191,14 +190,6 @@ section.zone-intake .source-sheet-preview .sheet-bbox-badge {
   display: block;
 }
 
-.cand-meta-sub {
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-  display: block;
-}
-
 .cand-score-pill {
   font-family: var(--font-mono);
   font-size: var(--text-xs);
@@ -350,4 +341,3 @@ footer.app-footer {
   font-size: var(--text-xs);
   color: var(--text-secondary);
 }
-/* </style> */
