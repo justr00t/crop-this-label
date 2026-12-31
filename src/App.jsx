@@ -27,13 +27,20 @@ import {
   canvasToObjectUrl
 } from './utils/pdfPipeline';
 import { buildPrintDocumentHtml } from './utils/printDocument';
+import {
+  LABEL_TARGET_WIDTH,
+  LABEL_TARGET_HEIGHT,
+  FIT_MODES,
+  normalizeRotationDeg,
+  renderCroppedLabelToCanvas
+} from './utils/labelRenderer';
 import './App.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 const CONFIG = {
-  TARGET_WIDTH: 1200,
-  TARGET_HEIGHT: 1800
+  TARGET_WIDTH: LABEL_TARGET_WIDTH,
+  TARGET_HEIGHT: LABEL_TARGET_HEIGHT
 };
 
 const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
@@ -180,6 +187,7 @@ function App() {
   const [allDetections, setAllDetections] = useState([]);
   const [detectionIndex, setDetectionIndex] = useState(0);
   const [rotationDeg, setRotationDeg] = useState(0);
+  const [fitMode, setFitMode] = useState(FIT_MODES.FIT);
   const [scanningProgress, setScanningProgress] = useState({ current: 0, total: 0 });
   const [errorMessage, setErrorMessage] = useState(null);
 
@@ -218,6 +226,9 @@ function App() {
   const thumbnailPromisesRef = useRef(new Map());
   const objectUrlsRef = useRef([]);
   const sourceImageRef = useRef(null);
+  const activeCropRef = useRef(null);
+  const rotationDegRef = useRef(0);
+  const fitModeRef = useRef(FIT_MODES.FIT);
   const totalPagesRef = useRef(0);
   const resultsAccumulator = useRef([]);
   const pagesFinished = useRef(0);
@@ -284,6 +295,7 @@ function App() {
     objectUrlsRef.current = [];
 
     sourceImageRef.current = null;
+    activeCropRef.current = null;
     pageThumbnailsRef.current = [];
     thumbnailPromisesRef.current.clear();
     totalPagesRef.current = 0;
@@ -563,36 +575,21 @@ function App() {
   );
 
   const drawCroppedOutput = useCallback(
-    (source, sx, sy, sw, sh, runId, seq) => {
+    (source, sx, sy, sw, sh, runId, seq, rotation = 0, mode = fitModeRef.current) => {
       const canvas = processedCanvasRef.current;
       if (!canvas) return false;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return false;
 
-      canvas.width = CONFIG.TARGET_WIDTH;
-      canvas.height = CONFIG.TARGET_HEIGHT;
-      ctx.fillStyle = 'white';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.save();
-      const isLandscape = sw > sh;
-      if (isLandscape) {
-        ctx.translate(canvas.width / 2, canvas.height / 2);
-        ctx.rotate((90 * Math.PI) / 180);
-        ctx.drawImage(
-          source,
-          sx,
-          sy,
-          sw,
-          sh,
-          -canvas.height / 2,
-          -canvas.width / 2,
-          canvas.height,
-          canvas.width
-        );
-      } else {
-        ctx.drawImage(source, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
-      }
-      ctx.restore();
+      const cropSpec = { source, sx, sy, sw, sh, runId };
+      activeCropRef.current = cropSpec;
+
+      const layout = renderCroppedLabelToCanvas(canvas, cropSpec, {
+        rotationDeg: rotation,
+        fitMode: mode,
+        targetWidth: CONFIG.TARGET_WIDTH,
+        targetHeight: CONFIG.TARGET_HEIGHT
+      });
+      if (!layout) return false;
+
       publishCanvasBlob(canvas, seq, () => {
         if (activeRunIdRef.current !== runId) return;
         const wasProcessing = statusRef.current === 'processing';
@@ -685,6 +682,7 @@ function App() {
         processedImageSeqRef.current !== seq;
 
       setDetectionIndex(index);
+      rotationDegRef.current = 0;
       setRotationDeg(0);
 
       const existingThumb = pageThumbnailsRef.current[pageIndex];
@@ -797,7 +795,10 @@ function App() {
     setAllDetections([]);
     setDetectionIndex(0);
     candidateOptionRefs.current = [];
+    rotationDegRef.current = 0;
     setRotationDeg(0);
+    fitModeRef.current = FIT_MODES.FIT;
+    setFitMode(FIT_MODES.FIT);
     setScanningProgress({ current: 0, total: 0 });
     setErrorMessage(null);
     rejectPendingWorkerRequests();
@@ -1164,42 +1165,34 @@ function App() {
     if (file) processFile(file);
   };
 
+  const rerenderActiveCrop = useCallback(
+    (nextRotation, nextFitMode) => {
+      const activeCrop = activeCropRef.current;
+      const canvas = processedCanvasRef.current;
+      if (!activeCrop || !canvas) return false;
+
+      const layout = renderCroppedLabelToCanvas(canvas, activeCrop, {
+        rotationDeg: nextRotation,
+        fitMode: nextFitMode,
+        targetWidth: CONFIG.TARGET_WIDTH,
+        targetHeight: CONFIG.TARGET_HEIGHT
+      });
+      if (!layout) return false;
+
+      const seq = ++processedImageSeqRef.current;
+      publishCanvasBlob(canvas, seq);
+      return true;
+    },
+    [publishCanvasBlob]
+  );
+
   const handleRotate = (angle = 90) => {
-    if (!processedImage) return;
-    const canvas = processedCanvasRef.current;
-    if (!canvas || !canvas.width || !canvas.height) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const oldWidth = canvas.width;
-    const oldHeight = canvas.height;
-
-    const buffer = document.createElement('canvas');
-    buffer.width = oldWidth;
-    buffer.height = oldHeight;
-    const bufferCtx = buffer.getContext('2d');
-    if (!bufferCtx) return;
-    bufferCtx.drawImage(canvas, 0, 0);
-
-    if (angle % 180 !== 0) {
-      canvas.width = oldHeight;
-      canvas.height = oldWidth;
-    }
-
-    ctx.save();
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.translate(canvas.width / 2, canvas.height / 2);
-    ctx.rotate((angle * Math.PI) / 180);
-    ctx.drawImage(buffer, -oldWidth / 2, -oldHeight / 2);
-    ctx.restore();
-
-    buffer.width = 0;
-    buffer.height = 0;
-
-    const seq = ++processedImageSeqRef.current;
-    const nextRotation = (rotationDeg + angle) % 360;
+    if (!processedImage || !activeCropRef.current) return;
+    const nextRotation = normalizeRotationDeg(rotationDegRef.current + angle);
+    rotationDegRef.current = nextRotation;
     setRotationDeg(nextRotation);
-    publishCanvasBlob(canvas, seq);
+    if (!rerenderActiveCrop(nextRotation, fitModeRef.current)) return;
+
     announce(
       nextRotation === 0
         ? 'Label rotated to 0 degrees. Ready to print.'
@@ -1208,10 +1201,30 @@ function App() {
   };
 
   const handleResetRotation = () => {
-    if (allDetections[detectionIndex]) {
+    if (activeCropRef.current) {
+      rotationDegRef.current = 0;
+      setRotationDeg(0);
+      rerenderActiveCrop(0, fitModeRef.current);
+      announce('Label orientation reset to 0 degrees.');
+    } else if (allDetections[detectionIndex]) {
       applyCrop(allDetections[detectionIndex], detectionIndex);
       announce('Label orientation reset to 0 degrees.');
     }
+  };
+
+  const handleFitModeChange = (nextMode) => {
+    if (!processedImage || !activeCropRef.current || nextMode === fitModeRef.current) {
+      return;
+    }
+    fitModeRef.current = nextMode;
+    setFitMode(nextMode);
+    if (!rerenderActiveCrop(rotationDegRef.current, nextMode)) return;
+
+    announce(
+      nextMode === FIT_MODES.FIT
+        ? 'Fit Ratio enabled. Aspect ratio locked for 4 by 6 thermal printing.'
+        : 'Fill 4 by 6 enabled. Label scaled edge to edge.'
+    );
   };
 
   const handlePrint = () => {
@@ -1607,7 +1620,7 @@ function App() {
           className="zone-stage"
           titleId="zoneStageTitle"
           title="STEP 2 · YOUR 4×6 LABEL"
-          meta={`4" × 6" · ${rotationDeg > 0 ? `ROTATED ${rotationDeg}°` : 'READY TO PRINT'}`}
+          meta={`4" × 6" · ${fitMode === FIT_MODES.FIT ? 'FIT LOCKED' : 'FILL 4×6'} · ${rotationDeg > 0 ? `ROTATED ${rotationDeg}°` : 'READY TO PRINT'}`}
         >
 
           <canvas ref={processedCanvasRef} style={{ display: 'none' }} />
@@ -1677,6 +1690,30 @@ function App() {
                 <RotateCcw size={14} />
                 <span>Reset</span>
               </button>
+              <div
+                className="fit-mode-toggle"
+                role="group"
+                aria-label="Label scaling mode"
+              >
+                <button
+                  type="button"
+                  className="fit-mode-btn"
+                  aria-pressed={fitMode === FIT_MODES.FIT}
+                  onClick={() => handleFitModeChange(FIT_MODES.FIT)}
+                  disabled={!processedImage}
+                >
+                  Fit Ratio
+                </button>
+                <button
+                  type="button"
+                  className="fit-mode-btn"
+                  aria-pressed={fitMode === FIT_MODES.FILL}
+                  onClick={() => handleFitModeChange(FIT_MODES.FILL)}
+                  disabled={!processedImage}
+                >
+                  Fill 4×6
+                </button>
+              </div>
             </div>
 
             <div className="export-group">
