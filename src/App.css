@@ -139,6 +139,29 @@ section.zone-intake .source-sheet-preview .sheet-bbox-badge {
   font-variant-numeric: tabular-nums;
 }
 
+@keyframes icon-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.icon-spin {
+  animation: icon-spin 1s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .icon-spin {
+    animation: none;
+  }
+}
+
+.source-summary {
+  min-width: 0;
+}
+
 .source-summary h3 {
   font-family: var(--font-display);
   font-size: var(--text-base);
@@ -224,20 +247,22 @@ section.zone-intake .error-callout p {
 
 /* Zone B: Calibrated 4x6 Thermal Output Stage */
 .stage-workspace {
+  --stage-frame-width: min(100%, clamp(180px, calc((100vh - 340px) * 2 / 3), 340px));
+  --stage-frame-width: min(100%, clamp(180px, calc((100dvh - 340px) * 2 / 3), 340px));
   flex: 1;
-  padding: var(--space-6);
+  padding: var(--space-4) var(--space-5);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: var(--space-4);
-  min-height: 520px;
+  gap: var(--space-3);
+  min-height: 0;
   background-color: var(--background);
 }
 
 .stage-dimension-bar {
-  width: 100%;
-  max-width: 360px;
+  width: var(--stage-frame-width);
+  max-width: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -257,8 +282,9 @@ section.zone-intake .error-callout p {
 }
 
 .label-sheet-frame {
-  width: 340px;
-  min-height: 500px;
+  width: var(--stage-frame-width);
+  max-width: 100%;
+  aspect-ratio: 2 / 3;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -266,22 +292,23 @@ section.zone-intake .error-callout p {
 
 .cropped-label-img {
   width: 100%;
-  height: auto;
-  max-height: 488px;
+  height: 100%;
+  max-height: 100%;
   object-fit: contain;
   display: block;
 }
 
 .empty-stage-blueprint {
   width: 100%;
-  min-height: 468px;
+  height: 100%;
+  flex: 1;
   border: 1.5px dashed var(--border-strong);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   text-align: center;
-  padding: var(--space-6);
+  padding: var(--space-5);
   gap: var(--space-3);
   color: var(--label-ink-muted);
 }
@@ -306,20 +333,139 @@ section.zone-intake .error-callout p {
   width: 100%;
   border-top: 1.5px solid var(--border-subtle);
   background-color: var(--surface);
-  padding: var(--space-4) var(--space-5);
+  padding: var(--space-3) var(--space-4);
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-3);
+  gap: var(--space-2);
 }
 
 .transform-group,
 .export-group {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: var(--space-2);
+}
+
+.stage-controls-bar .kraft-btn {
+  padding: 0.45rem 0.65rem;
+  gap: 0.35rem;
+  white-space: nowrap;
+}
+
+.stage-controls-bar .kraft-btn-primary {
+  font-size: var(--text-xs);
+  padding: 0.5rem 0.85rem;
+  gap: 0.4rem;
+  white-space: nowrap;
+}
+
+.stage-controls-bar .kraft-btn svg,
+.stage-controls-bar .kraft-btn-primary svg {
+  flex-shrink: 0;
+}
+
+@media (max-width: 1080px) and (min-width: 721px) {
+  .stage-controls-bar {
+    padding: var(--space-3);
+    gap: var(--space-1);
+  }
+
+  .transform-group,
+  .export-group {
+    gap: var(--space-1);
+  }
+
+  .stage-controls-bar .kraft-btn {
+    padding: 0.4rem 0.5rem;
+    gap: 0.25rem;
+  }
+
+  .stage-controls-bar .kraft-btn-primary {
+    padding: 0.45rem 0.65rem;
+    gap: 0.3rem;
+  }
+}
+
+@media (max-width: 720px) {
+  .stage-workspace {
+    padding: var(--space-3) var(--space-4);
+  }
+
+  .stage-controls-bar {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: var(--space-2);
+    padding: var(--space-3);
+  }
+
+  .transform-group {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--space-2);
+    width: 100%;
+  }
+
+  .export-group {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-2);
+    width: 100%;
+  }
+
+  .stage-controls-bar .kraft-btn,
+  .stage-controls-bar .kraft-btn-primary {
+    width: 100%;
+    min-width: 0;
+    padding: 0.5rem var(--space-2);
+  }
+}
+
+@media (max-width: 420px) {
+  .intake-body {
+    padding: var(--space-4);
+  }
+
+  .stage-workspace {
+    padding: var(--space-3);
+  }
+
+  .stage-dimension-bar {
+    font-size: 0.6875rem;
+    gap: var(--space-2);
+  }
+
+  .stage-controls-bar .kraft-btn {
+    font-size: 0.6875rem;
+    padding: 0.45rem 0.25rem;
+    gap: 0.25rem;
+  }
+
+  .stage-controls-bar .kraft-btn-primary {
+    font-size: var(--text-xs);
+    padding: 0.5rem 0.35rem;
+    gap: 0.3rem;
+  }
+}
+
+@media (max-width: 360px) {
+  .stage-dimension-bar {
+    font-size: 0.625rem;
+    white-space: nowrap;
+  }
+
+  .stage-controls-bar .kraft-btn {
+    font-size: 0.625rem;
+    padding: 0.45rem 0.2rem;
+    gap: 0.2rem;
+  }
+
+  .stage-controls-bar .kraft-btn svg {
+    width: 12px;
+    height: 12px;
+  }
 }
 
 .fit-mode-toggle {

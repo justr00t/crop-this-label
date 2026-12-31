@@ -1520,6 +1520,7 @@ function App() {
           titleId="zoneIntakeTitle"
           title="STEP 1 · SOURCE DOCUMENT"
           meta={sourceFileName}
+          metaTitle={sourceFileName}
         >
           <div className="intake-body">
             <input
