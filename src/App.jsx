@@ -54,8 +54,15 @@ import {
   sortDetections,
   findBestMatchId,
   buildLabelFilename,
+  buildLabelPdfFilename,
+  buildBatchPdfFilename,
   getBatchProgressSummary
 } from './utils/batchWorkflow';
+import {
+  create4x6PdfFromSources,
+  triggerPdfDownload,
+  clearCanvas
+} from './utils/pdfExport';
 import { PRINT_ACTIVE_ATTR, waitForImageReady } from './utils/printSheet';
 import {
   MODEL_STARTUP_TIMEOUT_MS,
@@ -214,6 +221,7 @@ function App() {
   const [scannedPageCount, setScannedPageCount] = useState(0);
   const [isScanningMore, setIsScanningMore] = useState(false);
   const [isBatchExporting, setIsBatchExporting] = useState(false);
+  const [isPdfExporting, setIsPdfExporting] = useState(false);
   const [isGeneratingSample, setIsGeneratingSample] = useState(false);
   const [fitMode, setFitMode] = useState(FIT_MODES.FIT);
   const [scanningProgress, setScanningProgress] = useState({ current: 0, total: 0 });
@@ -929,6 +937,72 @@ function App() {
     }
   }, []);
 
+  const renderDetectionToOffscreenCanvas = useCallback(
+    async (detection, savedRotationDeg, isStale) => {
+      if (!detection) return null;
+      const normalizedRot = normalizeRotationDeg(savedRotationDeg);
+      const { boundingBox, pageIndex = 0, pageWidth, pageHeight, sourceType } =
+        detection;
+      const tempCanvas = document.createElement('canvas');
+      try {
+        let drawn = false;
+        if (sourceType === 'pdf' && pdfDocRef.current) {
+          const fullCanvas = await renderFullResPdfPage(pageIndex, isStale);
+          if (!fullCanvas || isStale()) {
+            clearCanvas(tempCanvas);
+            return null;
+          }
+          const [sx, sy, sw, sh] = mapBoundingBoxToFullRes(
+            boundingBox,
+            pageWidth || fullCanvas.width,
+            pageHeight || fullCanvas.height,
+            fullCanvas.width,
+            fullCanvas.height
+          );
+          drawn = drawCroppedToCanvas(
+            tempCanvas,
+            fullCanvas,
+            sx,
+            sy,
+            sw,
+            sh,
+            normalizedRot
+          );
+        } else if (sourceImageRef.current) {
+          const img = sourceImageRef.current;
+          const fullWidth = img.naturalWidth || img.width;
+          const fullHeight = img.naturalHeight || img.height;
+          const [sx, sy, sw, sh] = mapBoundingBoxToFullRes(
+            boundingBox,
+            pageWidth || fullWidth,
+            pageHeight || fullHeight,
+            fullWidth,
+            fullHeight
+          );
+          drawn = drawCroppedToCanvas(
+            tempCanvas,
+            img,
+            sx,
+            sy,
+            sw,
+            sh,
+            normalizedRot
+          );
+        }
+
+        if (!drawn || isStale()) {
+          clearCanvas(tempCanvas);
+          return null;
+        }
+        return { canvas: tempCanvas, clearAfterEmbed: true };
+      } catch (err) {
+        clearCanvas(tempCanvas);
+        throw err;
+      }
+    },
+    [renderFullResPdfPage, drawCroppedToCanvas]
+  );
+
   const renderDetectionBlobUrl = useCallback(
     async (detection, savedRotationDeg, isStale) => {
       if (!detection) return null;
@@ -1304,6 +1378,7 @@ function App() {
     setScannedPageCount(0);
     setIsScanningMore(false);
     setIsBatchExporting(false);
+    setIsPdfExporting(false);
     fitModeRef.current = FIT_MODES.FIT;
     setFitMode(FIT_MODES.FIT);
     setScanningProgress({ current: 0, total: 0 });
@@ -2211,7 +2286,9 @@ function App() {
   };
 
   const handleDownloadSingle = () => {
-    if (status !== 'success' || !processedImage) return;
+    if (status !== 'success' || !processedImage || isPdfExporting || isBatchExporting) {
+      return;
+    }
     const filename = buildLabelFilename(
       sourceFileName,
       activeCand?.pageNum || 1,
@@ -2227,43 +2304,100 @@ function App() {
     triggerExportToast('download', 1);
   };
 
-  const handleDownloadAll = async () => {
-    if (status !== 'success' || allDetections.length === 0 || isBatchExporting) {
+  const handleDownloadSinglePdf = async () => {
+    if (
+      status !== 'success' ||
+      !processedImage ||
+      !processedCanvasRef.current ||
+      isPdfExporting ||
+      isBatchExporting
+    ) {
       return;
     }
     const runId = activeRunIdRef.current;
-    const isStale = () => activeRunIdRef.current !== runId;
-    setIsBatchExporting(true);
+    const isStale = () =>
+      activeRunIdRef.current !== runId || !isMountedRef.current;
+    setIsPdfExporting(true);
     try {
-      const downloadedIds = [];
-      for (let i = 0; i < allDetections.length; i++) {
-        if (isStale()) return;
-        const cand = allDetections[i];
+      const pdfBytes = await create4x6PdfFromSources([
+        processedCanvasRef.current
+      ]);
+      if (isStale()) return;
+      const filename = buildLabelPdfFilename(
+        sourceFileName,
+        activeCand?.pageNum || 1,
+        activeDetectionIndex + 1
+      );
+      triggerPdfDownload(pdfBytes, filename);
+      if (activeCand?.id) {
+        updateLabelState(activeCand.id, { downloaded: true });
+      }
+      announce('Downloaded 4 by 6 PDF label.');
+      triggerExportToast('download', 1);
+    } catch {
+      if (!isStale()) {
+        announce('Could not generate 4 by 6 PDF label.');
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setIsPdfExporting(false);
+      }
+    }
+  };
+
+  const handleDownloadAllPdf = async () => {
+    if (
+      status !== 'success' ||
+      allDetections.length === 0 ||
+      isPdfExporting ||
+      isBatchExporting
+    ) {
+      return;
+    }
+    const runId = activeRunIdRef.current;
+    const isStale = () =>
+      activeRunIdRef.current !== runId || !isMountedRef.current;
+    setIsPdfExporting(true);
+    try {
+      const orderedDetections = sortDetections(allDetections, 'page');
+      const exportedIds = [];
+      const sources = orderedDetections.map((cand) => async () => {
+        if (isStale()) return null;
         const savedRot =
           labelStateByIdRef.current[cand.id]?.rotationDeg ??
           defaultRotationDegRef.current;
-        const url = await renderDetectionBlobUrl(cand, savedRot, isStale);
-        if (!url || isStale()) continue;
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = buildLabelFilename(
-          sourceFileName,
-          cand.pageNum || 1,
-          i + 1
+        const rendered = await renderDetectionToOffscreenCanvas(
+          cand,
+          savedRot,
+          isStale
         );
-        link.click();
-        downloadedIds.push(cand.id);
-        if (i < allDetections.length - 1) {
-          await new Promise((resolve) => setTimeout(resolve, 150));
+        if (rendered && cand.id) {
+          exportedIds.push(cand.id);
         }
+        return rendered;
+      });
+      const pdfBytes = await create4x6PdfFromSources(sources);
+      if (isStale()) return;
+      const filename = buildBatchPdfFilename(
+        sourceFileName,
+        orderedDetections.length
+      );
+      triggerPdfDownload(pdfBytes, filename);
+      if (exportedIds.length > 0) {
+        markLabelsState(exportedIds, { downloaded: true });
       }
-      if (downloadedIds.length > 0 && !isStale()) {
-        markLabelsState(downloadedIds, { downloaded: true });
-        announce(`Downloaded ${downloadedIds.length} label PNG files.`);
-        triggerExportToast('download', downloadedIds.length);
+      announce(
+        `Downloaded ${orderedDetections.length} labels in one 4 by 6 PDF file.`
+      );
+      triggerExportToast('download', orderedDetections.length);
+    } catch {
+      if (!isStale()) {
+        announce('Could not generate multi-page 4 by 6 PDF.');
       }
     } finally {
-      setIsBatchExporting(false);
+      if (isMountedRef.current) {
+        setIsPdfExporting(false);
+      }
     }
   };
 
@@ -2278,13 +2412,16 @@ function App() {
   const remainingPdfPages = Math.max(0, pdfTotalPages - scannedPageCount);
   const batchProgress = getBatchProgressSummary(allDetections, labelStateById);
   const isMultiLabelBatch = allDetections.length > 1;
-  const activeDownloadFilename = activeCand
-    ? buildLabelFilename(
-        sourceFileName,
-        activeCand.pageNum || 1,
-        activeDetectionIndex + 1
-      )
-    : '';
+  const isExportBusy = isPdfExporting || isBatchExporting;
+  const activeDownloadFilename = isMultiLabelBatch
+    ? buildBatchPdfFilename(sourceFileName, allDetections.length)
+    : activeCand
+      ? buildLabelPdfFilename(
+          sourceFileName,
+          activeCand.pageNum || 1,
+          activeDetectionIndex + 1
+        )
+      : '';
   const fitModeLabel = fitMode === FIT_MODES.FIT ? 'FIT LOCKED' : 'FILL 4×6';
   const stageMetaText = isMultiLabelBatch
     ? `4" × 6" · LABEL ${activeDetectionIndex + 1} OF ${allDetections.length} · ${fitModeLabel} · ${
@@ -2382,6 +2519,7 @@ function App() {
 
       if (wasError || allDetections.length === 0) {
         const manualDetection = {
+          id: `label-manual-p${pageNum || 1}-${++detectionIdCounterRef.current}`,
           boundingBox,
           confidence: 1,
           pageSrc,
@@ -3164,11 +3302,54 @@ function App() {
                     <button
                       type="button"
                       className="kraft-btn-primary"
+                      disabled={
+                        status !== 'success' ||
+                        !processedImage ||
+                        isExportBusy
+                      }
+                      onClick={handleDownloadAllPdf}
+                    >
+                      <Download size={15} />
+                      <span>
+                        {isPdfExporting
+                          ? 'Generating PDF…'
+                          : 'Download All (PDF)'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="kraft-btn"
+                      disabled={
+                        status !== 'success' ||
+                        !processedImage ||
+                        isExportBusy
+                      }
+                      onClick={handleDownloadSinglePdf}
+                    >
+                      <Download size={15} />
+                      <span>Download 4×6 PDF</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="kraft-btn"
+                      disabled={
+                        status !== 'success' ||
+                        !processedImage ||
+                        isExportBusy
+                      }
+                      onClick={handleDownloadSingle}
+                    >
+                      <Download size={15} />
+                      <span>Download 4×6 PNG</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="kraft-btn"
                       onClick={handlePrintAll}
                       disabled={
                         status !== 'success' ||
                         !processedImage ||
-                        isBatchExporting
+                        isExportBusy
                       }
                     >
                       <Printer size={15} />
@@ -3182,32 +3363,14 @@ function App() {
                       type="button"
                       className="kraft-btn"
                       onClick={handlePrint}
-                      disabled={status !== 'success' || !processedImage}
-                    >
-                      <Printer size={15} />
-                      <span>Print 4×6 Label</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="kraft-btn"
-                      disabled={status !== 'success' || !processedImage}
-                      onClick={handleDownloadSingle}
-                    >
-                      <Download size={15} />
-                      <span>Download 4×6 PNG</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="kraft-btn"
                       disabled={
                         status !== 'success' ||
                         !processedImage ||
-                        isBatchExporting
+                        isExportBusy
                       }
-                      onClick={handleDownloadAll}
                     >
-                      <Download size={15} />
-                      <span>Download All</span>
+                      <Printer size={15} />
+                      <span>Print 4×6 Label</span>
                     </button>
                   </>
                 ) : (
@@ -3216,19 +3379,44 @@ function App() {
                       type="button"
                       className="kraft-btn"
                       onClick={handlePrint}
-                      disabled={status !== 'success' || !processedImage}
+                      disabled={
+                        status !== 'success' ||
+                        !processedImage ||
+                        isExportBusy
+                      }
                     >
                       <Printer size={15} />
                       <span>Print 4×6 Label</span>
                     </button>
                     <button
                       type="button"
-                      className="kraft-btn-primary"
-                      disabled={status !== 'success' || !processedImage}
+                      className="kraft-btn"
+                      disabled={
+                        status !== 'success' ||
+                        !processedImage ||
+                        isExportBusy
+                      }
                       onClick={handleDownloadSingle}
                     >
-                      <Download size={16} />
+                      <Download size={15} />
                       <span>Download 4×6 PNG</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="kraft-btn-primary"
+                      disabled={
+                        status !== 'success' ||
+                        !processedImage ||
+                        isExportBusy
+                      }
+                      onClick={handleDownloadSinglePdf}
+                    >
+                      <Download size={16} />
+                      <span>
+                        {isPdfExporting
+                          ? 'Generating PDF…'
+                          : 'Download 4×6 PDF'}
+                      </span>
                     </button>
                   </>
                 )}

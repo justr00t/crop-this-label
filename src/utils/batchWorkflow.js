@@ -77,6 +77,29 @@ export function buildLabelFilename(sourceFileName, pageNum = 1, labelIndex = 1) 
 }
 
 /**
+ * Builds a descriptive single-label 4x6 PDF filename: <source-base>_p<pageNum>_label<index>.pdf
+ */
+export function buildLabelPdfFilename(
+  sourceFileName,
+  pageNum = 1,
+  labelIndex = 1
+) {
+  const base = sanitizeBaseFilename(sourceFileName);
+  const safePage = Math.max(1, Math.floor(Number(pageNum) || 1));
+  const safeIndex = Math.max(1, Math.floor(Number(labelIndex) || 1));
+  return `${base}_p${safePage}_label${safeIndex}.pdf`;
+}
+
+/**
+ * Builds a descriptive multi-label 4x6 PDF filename: <source-base>_<count>_labels_4x6.pdf
+ */
+export function buildBatchPdfFilename(sourceFileName, labelCount = 1) {
+  const base = sanitizeBaseFilename(sourceFileName);
+  const safeCount = Math.max(1, Math.floor(Number(labelCount) || 1));
+  return `${base}_${safeCount}_labels_4x6.pdf`;
+}
+
+/**
  * Computes printed and saved progress counts for the current detection batch.
  */
 export function getBatchProgressSummary(detections, labelStateById = {}) {

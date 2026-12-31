@@ -546,18 +546,27 @@ section.zone-intake .error-callout p {
   background-color: var(--surface);
   padding: var(--space-3) var(--space-4);
   display: flex;
+  flex-direction: column;
   flex-wrap: nowrap;
-  align-items: center;
+  align-items: stretch;
   justify-content: space-between;
   gap: var(--space-2);
 }
 
-.transform-group,
-.export-group {
+.transform-group {
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
+}
+
+.export-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  width: 100%;
 }
 
 .export-controls-stack {
@@ -565,6 +574,8 @@ section.zone-intake .error-callout p {
   flex-direction: column;
   align-items: flex-end;
   gap: var(--space-1);
+  min-width: 0;
+  width: 100%;
 }
 
 .stage-controls-bar .export-group .kraft-btn,
@@ -577,6 +588,10 @@ section.zone-intake .error-callout p {
   font-size: 11px;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .stage-controls-bar .kraft-btn {
@@ -645,6 +660,7 @@ section.zone-intake .error-callout p {
     width: 100%;
   }
 
+  .export-group .kraft-btn-primary,
   .export-group .export-setup-btn {
     grid-column: 1 / -1;
   }
