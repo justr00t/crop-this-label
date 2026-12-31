@@ -80,6 +80,7 @@
   /* Light-Locked Physical Thermal Label Paper & Ink (Preserves Barcode Contrast in Dark Mode) */
   --label-paper: #fbfaf9;
   --label-ink: #221f1c;
+  --label-ink-muted: #67625d;
 
   /* Typography Voices */
   --font-display: 'Bricolage Grotesque', sans-serif;
