@@ -1,0 +1,178 @@
+export const PREFERENCES_STORAGE_KEY = 'crop-this-label-preferences';
+export const LEGACY_THEME_STORAGE_KEY = 'crop-this-label-theme';
+export const PREFERENCES_VERSION = 1;
+export const TOAST_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
+export const VALID_ROTATIONS = Object.freeze([0, 90, 180, 270]);
+
+export const THEME_COLORS = Object.freeze({
+  light: '#f9f8f7',
+  dark: '#1a1919'
+});
+
+export const DEFAULT_PREFERENCES = Object.freeze({
+  version: PREFERENCES_VERSION,
+  theme: null,
+  defaultRotationDeg: 0,
+  toastDismissedUntil: 0
+});
+
+function getDefaultStorage() {
+  try {
+    return typeof globalThis !== 'undefined' ? globalThis.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeThemePreference(value) {
+  return value === 'light' || value === 'dark' ? value : null;
+}
+
+export function normalizePreferenceRotation(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return 0;
+  }
+  const normalized = ((Math.trunc(value) % 360) + 360) % 360;
+  return VALID_ROTATIONS.includes(normalized) ? normalized : 0;
+}
+
+function normalizeTimestamp(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return 0;
+  }
+  return Math.trunc(value);
+}
+
+function readLegacyTheme(storage) {
+  if (!storage || typeof storage.getItem !== 'function') {
+    return null;
+  }
+  try {
+    return normalizeThemePreference(storage.getItem(LEGACY_THEME_STORAGE_KEY));
+  } catch {
+    return null;
+  }
+}
+
+export function readPreferences(storage = getDefaultStorage()) {
+  const base = { ...DEFAULT_PREFERENCES };
+  if (!storage || typeof storage.getItem !== 'function') {
+    return base;
+  }
+
+  let parsed = null;
+  try {
+    const raw = storage.getItem(PREFERENCES_STORAGE_KEY);
+    if (typeof raw === 'string' && raw.length > 0) {
+      parsed = JSON.parse(raw);
+    }
+  } catch {
+    parsed = null;
+  }
+
+  if (
+    parsed &&
+    typeof parsed === 'object' &&
+    !Array.isArray(parsed) &&
+    parsed.version === PREFERENCES_VERSION
+  ) {
+    base.theme = normalizeThemePreference(parsed.theme);
+    base.defaultRotationDeg = normalizePreferenceRotation(
+      parsed.defaultRotationDeg
+    );
+    base.toastDismissedUntil = normalizeTimestamp(parsed.toastDismissedUntil);
+  }
+
+  if (base.theme === null) {
+    base.theme = readLegacyTheme(storage);
+  }
+
+  return base;
+}
+
+export function writePreferences(patch = {}, storage = getDefaultStorage()) {
+  const current = readPreferences(storage);
+  const next = {
+    version: PREFERENCES_VERSION,
+    theme:
+      patch && Object.prototype.hasOwnProperty.call(patch, 'theme')
+        ? normalizeThemePreference(patch.theme)
+        : current.theme,
+    defaultRotationDeg:
+      patch && Object.prototype.hasOwnProperty.call(patch, 'defaultRotationDeg')
+        ? normalizePreferenceRotation(patch.defaultRotationDeg)
+        : current.defaultRotationDeg,
+    toastDismissedUntil:
+      patch && Object.prototype.hasOwnProperty.call(patch, 'toastDismissedUntil')
+        ? normalizeTimestamp(patch.toastDismissedUntil)
+        : current.toastDismissedUntil
+  };
+
+  if (!storage || typeof storage.setItem !== 'function') {
+    return { ok: false, preferences: next };
+  }
+
+  try {
+    storage.setItem(PREFERENCES_STORAGE_KEY, JSON.stringify(next));
+    if (next.theme === 'light' || next.theme === 'dark') {
+      try {
+        storage.setItem(LEGACY_THEME_STORAGE_KEY, next.theme);
+      } catch {
+        // Ignore legacy key mirror failure when primary payload succeeded.
+      }
+    }
+    return { ok: true, preferences: next };
+  } catch {
+    return { ok: false, preferences: next };
+  }
+}
+
+export function isExportToastSuppressed(preferences, now = Date.now()) {
+  const dismissedUntil = normalizeTimestamp(preferences?.toastDismissedUntil);
+  return dismissedUntil > now;
+}
+
+export function createToastDismissalTimestamp(now = Date.now()) {
+  return Math.trunc(now) + TOAST_COOLDOWN_MS;
+}
+
+export function applyThemeToDocument(
+  theme,
+  doc = typeof document !== 'undefined' ? document : null
+) {
+  const resolved = theme === 'dark' ? 'dark' : 'light';
+  if (!doc) return resolved;
+
+  if (doc.documentElement && typeof doc.documentElement.setAttribute === 'function') {
+    doc.documentElement.setAttribute('data-theme', resolved);
+  }
+  if (typeof doc.querySelector === 'function') {
+    const metaThemeColor = doc.querySelector('meta[name="theme-color"]');
+    if (metaThemeColor && typeof metaThemeColor.setAttribute === 'function') {
+      metaThemeColor.setAttribute('content', THEME_COLORS[resolved]);
+    }
+  }
+  return resolved;
+}
+
+export function hydrateThemeFromPreferences(
+  storage = getDefaultStorage(),
+  doc = typeof document !== 'undefined' ? document : null,
+  win = typeof window !== 'undefined' ? window : null
+) {
+  const prefs = readPreferences(storage);
+  let theme = prefs.theme;
+
+  if (!theme && win && typeof win.matchMedia === 'function') {
+    try {
+      if (win.matchMedia('(prefers-color-scheme: dark)').matches) {
+        theme = 'dark';
+      }
+    } catch {
+      // Ignore matchMedia errors if unavailable.
+    }
+  }
+
+  return applyThemeToDocument(theme === 'dark' ? 'dark' : 'light', doc);
+}
