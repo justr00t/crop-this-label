@@ -131,6 +131,41 @@ function createInitError(message) {
 }
 
 const COFFEE_URL = 'https://buymeacoffee.com/cropthislabel';
+const THEME_STORAGE_KEY = 'crop-this-label-theme';
+const THEME_COLORS = {
+  light: '#f9f8f7',
+  dark: '#1a1919'
+};
+
+function readSavedTheme() {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'light' || saved === 'dark') {
+      return saved;
+    }
+  } catch {
+    // Ignore storage access errors in restricted browsing contexts.
+  }
+  return null;
+}
+
+function writeSavedTheme(nextTheme) {
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, nextTheme);
+    return true;
+  } catch {
+    // Ignore storage access errors in restricted browsing contexts.
+    return false;
+  }
+}
+
+function applyThemeToDocument(nextTheme) {
+  document.documentElement.setAttribute('data-theme', nextTheme);
+  const metaThemeColor = document.querySelector('meta[name="theme-color"]');
+  if (metaThemeColor) {
+    metaThemeColor.setAttribute('content', THEME_COLORS[nextTheme] || THEME_COLORS.light);
+  }
+}
 
 function App() {
   const [status, setStatus] = useState('ready');
@@ -186,12 +221,42 @@ function App() {
   const resultsAccumulator = useRef([]);
   const pagesFinished = useRef(0);
   const finalizeDetectionsRef = useRef(null);
+  const hasManualThemeOverrideRef = useRef(false);
 
   const toggleTheme = () => {
     const next = theme === 'dark' ? 'light' : 'dark';
     setTheme(next);
-    document.documentElement.setAttribute('data-theme', next);
+    applyThemeToDocument(next);
+    if (!writeSavedTheme(next)) {
+      hasManualThemeOverrideRef.current = true;
+    }
   };
+
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') {
+      return undefined;
+    }
+
+    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+    const handleSchemeChange = (event) => {
+      if (hasManualThemeOverrideRef.current || readSavedTheme() !== null) {
+        return;
+      }
+      const next = event.matches ? 'dark' : 'light';
+      setTheme(next);
+      applyThemeToDocument(next);
+    };
+
+    if (typeof mediaQuery.addEventListener === 'function') {
+      mediaQuery.addEventListener('change', handleSchemeChange);
+      return () => mediaQuery.removeEventListener('change', handleSchemeChange);
+    }
+    if (typeof mediaQuery.addListener === 'function') {
+      mediaQuery.addListener(handleSchemeChange);
+      return () => mediaQuery.removeListener(handleSchemeChange);
+    }
+    return undefined;
+  }, []);
 
   useEffect(() => {
     statusRef.current = status;
