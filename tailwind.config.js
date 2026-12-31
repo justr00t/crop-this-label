@@ -16,7 +16,6 @@ export default {
         surface: {
           DEFAULT: 'var(--surface)',
           hover: 'var(--surface-hover)',
-          active: 'var(--surface-active)',
         },
         ink: {
           DEFAULT: 'var(--text)',
@@ -24,7 +23,6 @@ export default {
         },
         border: {
           subtle: 'var(--border-subtle)',
-          DEFAULT: 'var(--border)',
           strong: 'var(--border-strong)',
         },
         accent: {

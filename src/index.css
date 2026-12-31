@@ -1,7 +1,6 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
-/* <style> */
 
 /* ==========================================================================
    DIRECTION 5: KRAFT PRESS (seed: hue 69.12 · chroma: balanced · harmony: analogous)
@@ -12,58 +11,28 @@
   --neutral-1: #fdfdfc;
   --neutral-2: #f9f8f7;
   --neutral-3: #f2f0ee;
-  --neutral-4: #eae7e4;
-  --neutral-5: #e1ddd8;
   --neutral-6: #d7d1cb;
-  --neutral-7: #c9c2bb;
-  --neutral-8: #b1a9a1;
-  --neutral-9: #bfb6ab;
-  --neutral-10: #aca399;
   --neutral-11: #67625d;
   --neutral-12: #302d2a;
-  --accent-1: #fffcf9;
-  --accent-2: #fef8f0;
   --accent-3: #fdeede;
-  --accent-4: #f9e4cd;
-  --accent-5: #f5d9b9;
-  --accent-6: #f0cba3;
-  --accent-7: #e6bb8a;
-  --accent-8: #d3a065;
   --accent-9: #e9a95e;
   --accent-10: #d29750;
   --accent-11: #7e5c34;
-  --accent-12: #3b2a16;
   --accent-on-solid: #130c05;
   --orange-3: #ffece5;
   --orange-9: #e0704a;
   --orange-11: #8e503b;
-  --orange-on-solid: #150a07;
-  --yellow-3: #f5f1dc;
-  --yellow-9: #cbb850;
-  --yellow-11: #6e642d;
-  --yellow-on-solid: #0f0d04;
 
   /* Functional Semantic Status Tokens */
   --error-3: #ffebe9;
   --error-9: #e1524f;
   --error-11: #974843;
-  --success-3: #e0f8e0;
-  --success-9: #5ad664;
-  --success-11: #337437;
-  --warning-3: #f9f0dd;
-  --warning-9: #dbb155;
-  --warning-11: #76602f;
-  --info-3: #e3f3ff;
-  --info-9: #5baee5;
-  --info-11: #3d6886;
 
   /* Semantic Surface & Ink Aliases */
   --background: var(--neutral-1);
   --surface: var(--neutral-2);
   --surface-hover: var(--neutral-3);
-  --surface-active: var(--neutral-4);
   --border-subtle: var(--neutral-6);
-  --border: var(--neutral-7);
   --border-strong: var(--neutral-11);
   --text-secondary: var(--neutral-11);
   --text: var(--neutral-12);
@@ -75,7 +44,6 @@
   --secondary-3: var(--orange-3);
   --secondary-9: var(--orange-9);
   --secondary-11: var(--orange-11);
-  --secondary-on-solid: var(--orange-on-solid);
 
   /* Light-Locked Physical Thermal Label Paper & Ink (Preserves Barcode Contrast in Dark Mode) */
   --label-paper: #fbfaf9;
@@ -93,8 +61,6 @@
   --text-base: 1rem;
   --text-lg: 1.25rem;
   --text-xl: 1.563rem;
-  --text-2xl: 1.953rem;
-  --text-3xl: 2.441rem;
 
   /* Spacing Scale */
   --space-1: 0.25rem;
@@ -119,48 +85,20 @@
   --neutral-1: #131312;
   --neutral-2: #1a1919;
   --neutral-3: #232220;
-  --neutral-4: #2c2a27;
-  --neutral-5: #35322e;
   --neutral-6: #3f3b36;
-  --neutral-7: #4e4842;
-  --neutral-8: #665f58;
-  --neutral-9: #bfb6ab;
-  --neutral-10: #d2c9bf;
   --neutral-11: #bcb6b0;
   --neutral-12: #ebe7e3;
-  --accent-1: #15120f;
-  --accent-2: #1d1914;
   --accent-3: #2a2014;
-  --accent-4: #362714;
-  --accent-5: #442d12;
-  --accent-6: #52350e;
-  --accent-7: #65400d;
-  --accent-8: #845515;
   --accent-9: #e9a95e;
   --accent-10: #fbbd76;
   --accent-11: #d6b086;
-  --accent-12: #fbe4cb;
   --accent-on-solid: #130c05;
   --orange-3: #301d16;
   --orange-9: #e0704a;
   --orange-11: #eaa48d;
-  --orange-on-solid: #150a07;
-  --yellow-3: #252213;
-  --yellow-9: #cbb850;
-  --yellow-11: #c3b980;
-  --yellow-on-solid: #0f0d04;
   --error-3: #331a18;
   --error-9: #e1524f;
   --error-11: #f49c95;
-  --success-3: #152715;
-  --success-9: #5ad664;
-  --success-11: #88cb8a;
-  --warning-3: #282113;
-  --warning-9: #dbb155;
-  --warning-11: #cdb482;
-  --info-3: #17242d;
-  --info-9: #5baee5;
-  --info-11: #90bedf;
 }
 
 /* ==========================================================================
@@ -193,11 +131,6 @@ body {
   min-height: 100vh;
   font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
-}
-
-.tabular-nums {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
 }
 
 /* Top Instrument Bar / Masthead */
@@ -236,20 +169,6 @@ header.app-masthead {
   color: var(--text-secondary);
   letter-spacing: 0.04em;
   text-transform: uppercase;
-}
-
-header.app-masthead span.wasm-pill {
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  font-weight: 600;
-  color: var(--success-11);
-  background-color: var(--success-3);
-  border: 1.5px solid var(--success-9);
-  border-radius: var(--radius-ui);
-  padding: 0.25rem 0.65rem;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
 }
 
 /* Progressive Focus Workbench (Step 1 -> Step 2 Separated Stations) */
@@ -596,4 +515,3 @@ ul.guide-carriers > li {
     padding: var(--space-10) 0 var(--space-12);
   }
 }
-/* </style> */
