@@ -15,7 +15,7 @@
     "lucide-react": "^1.96.0",
     "onnxruntime-web": "1.17.1",
     "pdfjs-dist": "6.5.438",
-    "react": "^19.2.0",
+    "react": "^19.3.1",
     "react-dom": "^19.2.0"
   },
   "devDependencies": {
