@@ -460,13 +460,31 @@ div.label-sheet-frame {
   position: relative;
 }
 
+/* Visually Hidden Live Region / Screen Reader Utility */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 /* Keyboard Focus Ring */
 button:focus-visible,
 a:focus-visible,
 [role="button"]:focus-visible,
-.guide-faq summary:focus-visible {
+.guide-faq summary:focus-visible,
+[tabindex="-1"]:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+}
+
+[tabindex="-1"]:focus:not(:focus-visible) {
+  outline: none;
 }
 
 @media (max-width: 900px) {
