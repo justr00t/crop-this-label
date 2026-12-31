@@ -39,7 +39,7 @@
 
 [Primary Workbench Stage — Option C: Progressive Focus (`stage-progressive`)]
  ├── STEP 1 · SOURCE DOCUMENT (`section.zone-intake`: centered 620px card in `loading`/`ready`/`error`; 38fr left card in `processing`/`success`)
- │    ├── File Dropzone / Click-to-Upload / Window-wide Drag & Ctrl+V Paste Target (no sample sheet clutter)
+ │    ├── File Dropzone / Click-to-Upload / Window-wide Drag & Ctrl+V Paste Target + subtle **Load Sample Carrier Sheet** trigger in `ready` state (browser-generated synthetic sheet)
  │    ├── Progressive Hint (`"Step 2 (4.00\" × 6.00\" Thermal Stage) opens automatically once you drop or paste a file."`)
  │    ├── Source Document Preview (shows full 8.5×11 page with detected bounding-box highlight in `processing`/`success`)
  │    ├── Multi-Candidate Selector Strip (when ≥1 detections exist: Candidate #1 [98.4% · P1], #2 [86.2% · P2])
@@ -61,7 +61,7 @@ Every view and mock must support and clearly differentiate all 4 operational sta
 | State ID (`data-state`) | Trigger | Step 1 (`section.zone-intake`) | Step 2 (`section.zone-stage`) | Primary Action |
 |---|---|---|---|---|
 | **`loading`** | Initial page load while `label-model.onnx` & `pdf.js` initialize | Centered `620px` single card; dropzone disabled with `"Initializing local ONNX vision model..."` + progressive hint | Hidden (`display: none`) to eliminate empty-stage clutter | Wait (~1s) |
-| **`ready`** *(Default Empty)* | Model & `pdf.js` loaded; no file uploaded yet | Centered `620px` single card; active dropzone (`"Drop carrier PDF or label image"`) + format tags + progressive hint (`"Step 2 (4.00\" × 6.00\" Thermal Stage) opens automatically once you drop or paste a file."`) | Hidden (`display: none`) until a file is dropped or pasted | Upload / Drop / Paste file |
+| **`ready`** *(Default Empty)* | Model & `pdf.js` loaded; no file uploaded yet | Centered `620px` single card; active dropzone (`"Drop carrier PDF or label image"`) + format tags + subtle secondary **Load Sample Carrier Sheet** trigger (browser-generated synthetic sheet) + progressive hint (`"Step 2 (4.00\" × 6.00\" Thermal Stage) opens automatically once you drop or paste a file."`) | Hidden (`display: none`) until a file is dropped, pasted, or generated | Upload / Drop / Paste file or Load Sample Carrier Sheet |
 | **`processing`** | File selected/dropped/pasted; `pdf.js` rendering + ONNX worker running | Expands to `38fr` left card; source page preview visible with technical scan overlay: `"Scanning page X of Y..."` | Opens automatically as a separated `62fr` right card across `var(--space-6)` gap | Automatic transition to `success` or `error` |
 | **`success`** | ≥1 shipping label bounding box detected & cropped to `1200×1800` | `38fr` left card with source sheet preview (`1.5px solid var(--border-subtle)` internal rule), **"Upload New File"** / **"Clear"** buttons, and **Candidate Switcher Strip** | Separated `62fr` right card displaying high-contrast 4×6 cropped thermal label on calibrated stage + active `[Rotate 90° CW]`, `[Flip 180°]`, `[Reset 0°]` tools | **Download 4×6 PNG** or **Print 4×6 Label** |
 | **`error`** | 0 bounding boxes above `0.15` confidence threshold or unreadable file | Collapses back to centered `620px` single card with diagnostic callout: `"No shipping label region detected"` + **"Try Another File"** action | Hidden (`display: none`) | **Try Another File** |

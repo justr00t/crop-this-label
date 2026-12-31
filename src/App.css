@@ -74,6 +74,25 @@
   padding-top: var(--space-2);
 }
 
+.sample-intake-row {
+  display: flex;
+  justify-content: center;
+}
+
+button.kraft-btn.sample-sheet-btn {
+  background-color: var(--surface);
+  color: var(--text-secondary);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-ui-sm);
+  padding: 0.45rem 0.85rem;
+}
+
+button.kraft-btn.sample-sheet-btn:hover:not(:disabled) {
+  background-color: var(--surface-hover);
+  color: var(--text);
+  border-color: var(--neutral-12);
+}
+
 /* Source Sheet Preview & Highlighted Bounding Box */
 .source-sheet-preview {
   display: grid;
