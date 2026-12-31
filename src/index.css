@@ -135,6 +135,7 @@ img {
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
@@ -190,13 +191,13 @@ header.app-masthead {
 
 /* Progressive Focus Workbench (Step 1 -> Step 2 Separated Stations) */
 main.workbench-shell {
-  max-width: 1100px;
+  max-width: 1200px;
   width: calc(100% - 2rem);
-  margin: var(--space-6) auto;
+  margin: var(--space-5) auto;
   display: grid;
-  grid-template-columns: 38fr 62fr;
+  grid-template-columns: 36fr 64fr;
   gap: var(--space-6);
-  align-items: stretch;
+  align-items: start;
   background: transparent;
   border: none;
   box-shadow: none;
@@ -224,6 +225,7 @@ section.zone-intake {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  min-width: 0;
 }
 
 section.zone-stage {
@@ -234,6 +236,7 @@ section.zone-stage {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  min-width: 0;
 }
 
 .zone-header {
@@ -253,6 +256,7 @@ section.zone-stage {
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--text);
+  flex-shrink: 0;
 }
 
 .zone-meta {
@@ -260,6 +264,13 @@ section.zone-stage {
   font-size: var(--text-xs);
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
+}
+
+.zone-header .zone-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Signature Kraft Press Tactile Buttons & Interactive Controls */
@@ -283,12 +294,12 @@ a.kraft-btn {
   transition: transform 90ms ease, box-shadow 90ms ease, background-color 120ms ease;
 }
 
-button.kraft-btn:hover,
+button.kraft-btn:hover:not(:disabled),
 a.kraft-btn:hover {
   background-color: var(--surface-hover);
 }
 
-button.kraft-btn:active,
+button.kraft-btn:active:not(:disabled),
 a.kraft-btn:active {
   transform: translate(2px, 2px);
   box-shadow: var(--shadow-ui-sm);
@@ -319,13 +330,20 @@ button.kraft-btn-primary {
   transition: transform 90ms ease, box-shadow 90ms ease, background-color 120ms ease;
 }
 
-button.kraft-btn-primary:hover {
+button.kraft-btn-primary:hover:not(:disabled) {
   background-color: var(--accent-solid-hover);
 }
 
-button.kraft-btn-primary:active {
+button.kraft-btn-primary:active:not(:disabled) {
   transform: translate(2px, 2px);
   box-shadow: var(--shadow-ui-sm);
+}
+
+button.kraft-btn-primary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
 }
 
 /* Dropzone Intake Well */
@@ -430,12 +448,21 @@ a:focus-visible,
     margin: var(--space-3) auto;
     gap: var(--space-4);
   }
+
+  .workbench-page[data-state="processing"] section.zone-stage,
+  .workbench-page[data-state="success"] section.zone-stage {
+    order: -1;
+  }
 }
 
 @media (max-width: 640px) {
   .masthead-inner {
     padding: var(--space-3) var(--space-4);
     flex-wrap: wrap;
+  }
+
+  .zone-header {
+    padding: var(--space-3) var(--space-4);
   }
 }
 /* ==========================================================================
