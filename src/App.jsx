@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Upload,
-  Loader2,
   RotateCw,
   RotateCcw,
   FlipVertical,
@@ -14,6 +13,7 @@ import {
 } from 'lucide-react';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
+import modelUrl from './assets/label-model.onnx';
 import { BrandLogo } from './components/BrandLogo';
 import './App.css';
 
@@ -127,11 +127,16 @@ function createAbortError() {
   return err;
 }
 
-const MODEL_URL = '/label-model.onnx';
+function createInitError(message) {
+  const err = new Error(message);
+  err.isInitError = true;
+  return err;
+}
+
 const COFFEE_URL = 'https://buymeacoffee.com/cropthislabel';
 
 function App() {
-  const [status, setStatus] = useState('loading');
+  const [status, setStatus] = useState('ready');
   const [theme, setTheme] = useState(
     () => document.documentElement.getAttribute('data-theme') || 'light'
   );
@@ -146,8 +151,10 @@ function App() {
   const [errorMessage, setErrorMessage] = useState(null);
 
   const workerRef = useRef(null);
-  const modelBufferRef = useRef(null);
-  const workerInitializedRef = useRef(false);
+  const workerReadyPromiseRef = useRef(null);
+  const workerInitFailedRef = useRef(false);
+  const modelAbortControllerRef = useRef(null);
+  const rejectWorkerInitRef = useRef(null);
   const pendingWorkerRequestRef = useRef(null);
   const requestIdCounterRef = useRef(0);
   const activeRunIdRef = useRef(0);
@@ -164,20 +171,77 @@ function App() {
   };
 
   const spawnWorker = useCallback(() => {
+    if (modelAbortControllerRef.current) {
+      modelAbortControllerRef.current.abort();
+      modelAbortControllerRef.current = null;
+    }
+    if (rejectWorkerInitRef.current) {
+      rejectWorkerInitRef.current(createAbortError());
+      rejectWorkerInitRef.current = null;
+    }
     if (workerRef.current) {
       workerRef.current.terminate();
       workerRef.current = null;
     }
-    workerInitializedRef.current = false;
+    workerInitFailedRef.current = false;
+
+    const controller = new AbortController();
+    modelAbortControllerRef.current = controller;
 
     const worker = new Worker(
       new URL('./workers/labelWorker.js', import.meta.url),
       { type: 'module' }
     );
 
+    let resolveInit;
+    let rejectInit;
+    let initSettled = false;
+
+    const settleResolve = () => {
+      if (!initSettled) {
+        initSettled = true;
+        if (rejectWorkerInitRef.current === settleReject) {
+          rejectWorkerInitRef.current = null;
+        }
+        resolveInit();
+      }
+    };
+
+    const settleReject = (err) => {
+      if (!initSettled) {
+        initSettled = true;
+        if (rejectWorkerInitRef.current === settleReject) {
+          rejectWorkerInitRef.current = null;
+        }
+        if (err?.name !== 'AbortError') {
+          workerInitFailedRef.current = true;
+        }
+        rejectInit(err);
+      }
+    };
+
+    const initPromise = new Promise((resolve, reject) => {
+      resolveInit = resolve;
+      rejectInit = reject;
+    });
+    // Prevent unhandled rejection if background warmup fails before an upload
+    initPromise.catch(() => {});
+
+    rejectWorkerInitRef.current = settleReject;
+    workerReadyPromiseRef.current = initPromise;
+
     worker.onmessage = (e) => {
       const { type, requestId, payload, message } = e.data || {};
-      if (type === 'init-success' || type === 'init-error') {
+      if (type === 'init-success') {
+        settleResolve();
+        return;
+      }
+      if (type === 'init-error') {
+        settleReject(
+          createInitError(
+            message || 'Unable to initialize the label detection model.'
+          )
+        );
         return;
       }
 
@@ -195,6 +259,9 @@ function App() {
     };
 
     worker.onerror = () => {
+      settleReject(
+        createInitError('Label detection worker encountered an error.')
+      );
       const pending = pendingWorkerRequestRef.current;
       if (pending) {
         pendingWorkerRequestRef.current = null;
@@ -204,13 +271,33 @@ function App() {
 
     workerRef.current = worker;
 
-    if (modelBufferRef.current) {
-      worker.postMessage({
-        type: 'init',
-        modelBuffer: modelBufferRef.current
+    fetch(modelUrl, { signal: controller.signal })
+      .then((response) => {
+        if (!response.ok) {
+          throw new Error(
+            `Failed to load label detection model (HTTP ${response.status}).`
+          );
+        }
+        return response.arrayBuffer();
+      })
+      .then((buffer) => {
+        if (controller.signal.aborted || workerRef.current !== worker) {
+          return;
+        }
+        worker.postMessage({ type: 'init', modelBuffer: buffer }, [buffer]);
+      })
+      .catch((err) => {
+        if (err?.name === 'AbortError' || controller.signal.aborted) {
+          settleReject(createAbortError());
+          return;
+        }
+        console.warn('AI Model fetch failed:', err);
+        settleReject(
+          createInitError(
+            'Unable to load the label detection model. Please check your connection and try again.'
+          )
+        );
       });
-      workerInitializedRef.current = true;
-    }
 
     return worker;
   }, []);
@@ -284,38 +371,24 @@ function App() {
 
   useEffect(() => {
     document.title = 'Crop This Label — 4×6 Thermal Label Cropper';
-    let cancelled = false;
+    spawnWorker();
 
-    const initEnvironment = async () => {
-      try {
-        const response = await fetch(MODEL_URL);
-        if (response.ok) {
-          const buffer = await response.arrayBuffer();
-          if (!cancelled) {
-            modelBufferRef.current = buffer;
-          }
-        }
-      } catch {
-        console.warn('AI Model fetch failed. Ensure label-model.onnx is in public/.');
-      }
-
-      if (cancelled) return;
-      spawnWorker();
-
-      if (!cancelled) {
-        setStatus((prev) => (prev === 'loading' ? 'ready' : prev));
-      }
-    };
-
-    initEnvironment();
     return () => {
-      cancelled = true;
+      if (modelAbortControllerRef.current) {
+        modelAbortControllerRef.current.abort();
+        modelAbortControllerRef.current = null;
+      }
+      if (rejectWorkerInitRef.current) {
+        rejectWorkerInitRef.current(createAbortError());
+        rejectWorkerInitRef.current = null;
+      }
       if (pendingWorkerRequestRef.current) {
         pendingWorkerRequestRef.current.reject(createAbortError());
         pendingWorkerRequestRef.current = null;
       }
       workerRef.current?.terminate();
       workerRef.current = null;
+      workerReadyPromiseRef.current = null;
     };
   }, [spawnWorker]);
 
@@ -352,18 +425,27 @@ function App() {
   }, [spawnWorker, reset]);
 
   const sendImageDataToWorker = useCallback(
-    (imageData, width, height, pageIndex, runId) => {
+    async (imageData, width, height, pageIndex, runId) => {
       if (activeRunIdRef.current !== runId) {
-        return Promise.reject(createAbortError());
+        throw createAbortError();
       }
 
-      const worker = workerRef.current || spawnWorker();
-      if (!workerInitializedRef.current && modelBufferRef.current) {
-        worker.postMessage({
-          type: 'init',
-          modelBuffer: modelBufferRef.current
-        });
-        workerInitializedRef.current = true;
+      if (!workerRef.current || workerInitFailedRef.current) {
+        spawnWorker();
+      }
+
+      const readyPromise = workerReadyPromiseRef.current;
+      if (readyPromise) {
+        await readyPromise;
+      }
+
+      if (activeRunIdRef.current !== runId) {
+        throw createAbortError();
+      }
+
+      const worker = workerRef.current;
+      if (!worker) {
+        throw createAbortError();
       }
 
       const requestId = ++requestIdCounterRef.current;
@@ -553,6 +635,9 @@ function App() {
             if (err?.name === 'AbortError' || activeRunIdRef.current !== runId) {
               throw createAbortError();
             }
+            if (err?.isInitError) {
+              throw err;
+            }
             pagesFinished.current += 1;
             setScanningProgress({
               current: pagesFinished.current,
@@ -574,7 +659,7 @@ function App() {
 
   const processFile = useCallback(
     async (uploadedFile) => {
-      if (!uploadedFile || status === 'loading' || status === 'processing') return;
+      if (!uploadedFile || status === 'processing') return;
 
       const validation = validateUploadedFile(uploadedFile);
       if (!validation.ok) {
@@ -665,7 +750,7 @@ function App() {
 
   const handleDragOver = (e) => {
     e.preventDefault();
-    if (status !== 'loading' && status !== 'processing') {
+    if (status !== 'processing') {
       setIsDragging(true);
     }
   };
@@ -806,25 +891,20 @@ function App() {
               type="file"
               accept=".pdf,image/png,image/jpeg,image/webp"
               onChange={handleFileUpload}
-              disabled={status === 'loading' || status === 'processing'}
+              disabled={status === 'processing'}
               style={{ display: 'none' }}
             />
 
-            {(status === 'loading' || status === 'ready') && (
+            {status === 'ready' && (
               <>
                 <div
                   className="dropzone-well"
                   role="button"
                   tabIndex={0}
                   data-dragging={isDragging}
-                  onClick={() =>
-                    status !== 'loading' && fileInputRef.current?.click()
-                  }
+                  onClick={() => fileInputRef.current?.click()}
                   onKeyDown={(e) => {
-                    if (
-                      (e.key === 'Enter' || e.key === ' ') &&
-                      status !== 'loading'
-                    ) {
+                    if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
                       fileInputRef.current?.click();
                     }
@@ -834,16 +914,10 @@ function App() {
                   onDrop={handleDrop}
                 >
                   <div style={{ marginBottom: 'var(--space-3)' }}>
-                    {status === 'loading' ? (
-                      <Loader2 size={28} />
-                    ) : (
-                      <Upload size={28} />
-                    )}
+                    <Upload size={28} />
                   </div>
                   <h2 className="dropzone-headline">
-                    {status === 'loading'
-                      ? 'Preparing label cropper...'
-                      : 'Drop a shipping label PDF or screenshot'}
+                    Drop a shipping label PDF or screenshot
                   </h2>
                   <p className="dropzone-subcopy">
                     Or click to browse · Press Ctrl+V to paste from clipboard ·
