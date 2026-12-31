@@ -160,6 +160,10 @@ function App() {
   const activeRunIdRef = useRef(0);
   const fileInputRef = useRef(null);
   const processedCanvasRef = useRef(null);
+  const processedImageUrlRef = useRef(null);
+  const processedImageSeqRef = useRef(0);
+  const pendingPrintUrlsRef = useRef(new Map());
+  const deferredRevokeUrlsRef = useRef(new Set());
   const pageImagesRef = useRef([]);
   const resultsAccumulator = useRef([]);
   const pagesFinished = useRef(0);
@@ -302,59 +306,118 @@ function App() {
     return worker;
   }, []);
 
-  const applyCrop = useCallback((detection, index = 0) => {
-    if (!detection) return;
-    const { boundingBox, pageSrc } = detection;
-    const [x, y, w, h] = boundingBox;
-    const runId = activeRunIdRef.current;
-    setDetectionIndex(index);
-    setOriginalImage(pageSrc);
-    setRotationDeg(0);
-
-    const img = new Image();
-    img.onload = () => {
-      if (activeRunIdRef.current !== runId) return;
-      const canvas = processedCanvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext('2d');
-      canvas.width = CONFIG.TARGET_WIDTH;
-      canvas.height = CONFIG.TARGET_HEIGHT;
-      ctx.fillStyle = 'white';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.save();
-      const isLandscape = w > h;
-      if (isLandscape) {
-        ctx.translate(canvas.width / 2, canvas.height / 2);
-        ctx.rotate((90 * Math.PI) / 180);
-        ctx.drawImage(
-          img,
-          x,
-          y,
-          w,
-          h,
-          -canvas.height / 2,
-          -canvas.width / 2,
-          canvas.height,
-          canvas.width
-        );
-      } else {
-        ctx.drawImage(img, x, y, w, h, 0, 0, canvas.width, canvas.height);
-      }
-      ctx.restore();
-      setProcessedImage(canvas.toDataURL('image/png'));
-      setErrorMessage(null);
-      setStatus('success');
-    };
-    img.onerror = () => {
-      if (activeRunIdRef.current !== runId) return;
-      setErrorMessage({
-        title: 'Unable to render cropped label',
-        detail: 'The source page image could not be decoded. Please try uploading the file again.'
-      });
-      setStatus('error');
-    };
-    img.src = pageSrc;
+  const revokeProcessedImageUrl = useCallback((url) => {
+    if (!url || !url.startsWith('blob:')) return;
+    const pendingCount = pendingPrintUrlsRef.current.get(url) || 0;
+    if (pendingCount > 0) {
+      deferredRevokeUrlsRef.current.add(url);
+      return;
+    }
+    URL.revokeObjectURL(url);
   }, []);
+
+  const releaseProcessedImageUrl = useCallback(
+    (nextUrl = null) => {
+      const prevUrl = processedImageUrlRef.current;
+      processedImageUrlRef.current = nextUrl;
+      if (prevUrl && prevUrl !== nextUrl) {
+        revokeProcessedImageUrl(prevUrl);
+      }
+    },
+    [revokeProcessedImageUrl]
+  );
+
+  const publishCanvasBlob = useCallback(
+    (canvas, seq, onSuccess) => {
+      if (!canvas) return;
+      canvas.toBlob((blob) => {
+        if (!blob) return;
+        const nextUrl = URL.createObjectURL(blob);
+        if (processedImageSeqRef.current !== seq) {
+          URL.revokeObjectURL(nextUrl);
+          return;
+        }
+        releaseProcessedImageUrl(nextUrl);
+        setProcessedImage(nextUrl);
+        if (onSuccess) {
+          onSuccess();
+        }
+      }, 'image/png');
+    },
+    [releaseProcessedImageUrl]
+  );
+
+  const applyCrop = useCallback(
+    (detection, index = 0) => {
+      if (!detection) return;
+      const { boundingBox, pageSrc } = detection;
+      const [x, y, w, h] = boundingBox;
+      const runId = activeRunIdRef.current;
+      const seq = ++processedImageSeqRef.current;
+      setDetectionIndex(index);
+      setOriginalImage(pageSrc);
+      setRotationDeg(0);
+
+      const img = new Image();
+      img.onload = () => {
+        if (
+          activeRunIdRef.current !== runId ||
+          processedImageSeqRef.current !== seq
+        ) {
+          return;
+        }
+        const canvas = processedCanvasRef.current;
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        canvas.width = CONFIG.TARGET_WIDTH;
+        canvas.height = CONFIG.TARGET_HEIGHT;
+        ctx.fillStyle = 'white';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.save();
+        const isLandscape = w > h;
+        if (isLandscape) {
+          ctx.translate(canvas.width / 2, canvas.height / 2);
+          ctx.rotate((90 * Math.PI) / 180);
+          ctx.drawImage(
+            img,
+            x,
+            y,
+            w,
+            h,
+            -canvas.height / 2,
+            -canvas.width / 2,
+            canvas.height,
+            canvas.width
+          );
+        } else {
+          ctx.drawImage(img, x, y, w, h, 0, 0, canvas.width, canvas.height);
+        }
+        ctx.restore();
+        publishCanvasBlob(canvas, seq, () => {
+          if (activeRunIdRef.current !== runId) return;
+          setErrorMessage(null);
+          setStatus('success');
+        });
+      };
+      img.onerror = () => {
+        if (
+          activeRunIdRef.current !== runId ||
+          processedImageSeqRef.current !== seq
+        ) {
+          return;
+        }
+        setErrorMessage({
+          title: 'Unable to render cropped label',
+          detail:
+            'The source page image could not be decoded. Please try uploading the file again.'
+        });
+        setStatus('error');
+      };
+      img.src = pageSrc;
+    },
+    [publishCanvasBlob]
+  );
 
   const finalizeDetections = useCallback(() => {
     const sorted = [...resultsAccumulator.current].sort(
@@ -392,7 +455,16 @@ function App() {
     };
   }, [spawnWorker]);
 
+  useEffect(() => {
+    return () => {
+      processedImageSeqRef.current += 1;
+      releaseProcessedImageUrl(null);
+    };
+  }, [releaseProcessedImageUrl]);
+
   const clearWorkingState = useCallback(() => {
+    processedImageSeqRef.current += 1;
+    releaseProcessedImageUrl(null);
     setOriginalImage(null);
     setProcessedImage(null);
     setAllDetections([]);
@@ -406,7 +478,7 @@ function App() {
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
-  }, []);
+  }, [releaseProcessedImageUrl]);
 
   const reset = useCallback(() => {
     clearWorkingState();
@@ -769,27 +841,39 @@ function App() {
 
   const handleRotate = (angle = 90) => {
     if (!processedImage) return;
-    const img = new Image();
-    img.onload = () => {
-      const canvas = processedCanvasRef.current;
-      const ctx = canvas.getContext('2d');
-      const oldWidth = canvas.width;
-      const oldHeight = canvas.height;
+    const canvas = processedCanvasRef.current;
+    if (!canvas || !canvas.width || !canvas.height) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
 
-      if (angle % 180 !== 0) {
-        canvas.width = oldHeight;
-        canvas.height = oldWidth;
-      }
+    const oldWidth = canvas.width;
+    const oldHeight = canvas.height;
 
-      ctx.save();
-      ctx.translate(canvas.width / 2, canvas.height / 2);
-      ctx.rotate((angle * Math.PI) / 180);
-      ctx.drawImage(img, -img.width / 2, -img.height / 2);
-      ctx.restore();
-      setRotationDeg((prev) => (prev + angle) % 360);
-      setProcessedImage(canvas.toDataURL('image/png'));
-    };
-    img.src = processedImage;
+    const buffer = document.createElement('canvas');
+    buffer.width = oldWidth;
+    buffer.height = oldHeight;
+    const bufferCtx = buffer.getContext('2d');
+    if (!bufferCtx) return;
+    bufferCtx.drawImage(canvas, 0, 0);
+
+    if (angle % 180 !== 0) {
+      canvas.width = oldHeight;
+      canvas.height = oldWidth;
+    }
+
+    ctx.save();
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.translate(canvas.width / 2, canvas.height / 2);
+    ctx.rotate((angle * Math.PI) / 180);
+    ctx.drawImage(buffer, -oldWidth / 2, -oldHeight / 2);
+    ctx.restore();
+
+    buffer.width = 0;
+    buffer.height = 0;
+
+    const seq = ++processedImageSeqRef.current;
+    setRotationDeg((prev) => (prev + angle) % 360);
+    publishCanvasBlob(canvas, seq);
   };
 
   const handleResetRotation = () => {
@@ -800,11 +884,34 @@ function App() {
 
   const handlePrint = () => {
     if (!processedImage) return;
+    const printUrl = processedImage;
     const pw = window.open('', '_blank');
     if (!pw) {
       alert('Allow popups to print.');
       return;
     }
+
+    const isBlobUrl = printUrl.startsWith('blob:');
+    let printPinReleased = false;
+    if (isBlobUrl) {
+      const nextCount = (pendingPrintUrlsRef.current.get(printUrl) || 0) + 1;
+      pendingPrintUrlsRef.current.set(printUrl, nextCount);
+    }
+    const releasePrintPin = () => {
+      if (!isBlobUrl || printPinReleased) return;
+      printPinReleased = true;
+      const prevCount = pendingPrintUrlsRef.current.get(printUrl) || 0;
+      if (prevCount <= 1) {
+        pendingPrintUrlsRef.current.delete(printUrl);
+        if (deferredRevokeUrlsRef.current.has(printUrl)) {
+          deferredRevokeUrlsRef.current.delete(printUrl);
+          URL.revokeObjectURL(printUrl);
+        }
+      } else {
+        pendingPrintUrlsRef.current.set(printUrl, prevCount - 1);
+      }
+    };
+
     const styles = getComputedStyle(document.documentElement);
     const readToken = (name) => styles.getPropertyValue(['', '', name].join('-')).trim();
     const bg = readToken('background') || 'white';
@@ -827,12 +934,16 @@ function App() {
       () => {
         pw.setTimeout(() => {
           pw.print();
+          releasePrintPin();
           pw.close();
         }, 400);
       },
       { once: true }
     );
-    img.src = processedImage;
+    img.addEventListener('error', releasePrintPin, { once: true });
+    pw.addEventListener('pagehide', releasePrintPin, { once: true });
+    pw.addEventListener('beforeunload', releasePrintPin, { once: true });
+    img.src = printUrl;
     doc.body.appendChild(img);
   };
 
