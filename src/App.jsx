@@ -37,6 +37,13 @@ import {
   extractDetectionImageData,
   canvasToObjectUrl
 } from './utils/pdfPipeline';
+import {
+  PDF_PAGE_BATCH_SIZE,
+  sortDetections,
+  findBestMatchId,
+  buildLabelFilename,
+  getBatchProgressSummary
+} from './utils/batchWorkflow';
 import { PRINT_ACTIVE_ATTR, waitForImageReady } from './utils/printSheet';
 import {
   MODEL_STARTUP_TIMEOUT_MS,
@@ -70,7 +77,6 @@ const ALLOWED_MIME_TYPES = new Set([
   'image/webp'
 ]);
 const ALLOWED_EXTENSIONS = new Set(['.pdf', '.png', '.jpg', '.jpeg', '.webp']);
-const MAX_PDF_PAGES = 20;
 const PDF_RENDER_SCALE = 4.0;
 const MAX_CANVAS_EDGE = 4096;
 const MAX_CANVAS_PIXELS = 16 * 1024 * 1024; // 16 MP
@@ -207,11 +213,18 @@ function App() {
   const [allDetections, setAllDetections] = useState([]);
   const [detectionIndex, setDetectionIndex] = useState(0);
   const [rotationDeg, setRotationDeg] = useState(0);
+  const [sortMode, setSortMode] = useState('page');
+  const [labelStateById, setLabelStateById] = useState({});
+  const [pdfTotalPages, setPdfTotalPages] = useState(0);
+  const [scannedPageCount, setScannedPageCount] = useState(0);
+  const [isScanningMore, setIsScanningMore] = useState(false);
+  const [isBatchExporting, setIsBatchExporting] = useState(false);
   const [fitMode, setFitMode] = useState(FIT_MODES.FIT);
   const [scanningProgress, setScanningProgress] = useState({ current: 0, total: 0 });
   const [errorMessage, setErrorMessage] = useState(null);
   const [sourcePageCount, setSourcePageCount] = useState(0);
   const [cropModalOpen, setCropModalOpen] = useState(false);
+  const [batchPrintImages, setBatchPrintImages] = useState(null);
 
   const {
     announcement,
@@ -246,6 +259,7 @@ function App() {
   const pendingPrintUrlsRef = useRef(new Map());
   const deferredRevokeUrlsRef = useRef(new Set());
   const printImageRef = useRef(null);
+  const batchPrintImageRefs = useRef([]);
   const isPreparingPrintRef = useRef(false);
   const isMountedRef = useRef(true);
   const pdfDocRef = useRef(null);
@@ -261,6 +275,14 @@ function App() {
   const rotationDegRef = useRef(0);
   const fitModeRef = useRef(FIT_MODES.FIT);
   const totalPagesRef = useRef(0);
+  const pdfTotalPagesRef = useRef(0);
+  const scannedPageCountRef = useRef(0);
+  const isAppendingChunkRef = useRef(false);
+  const sortModeRef = useRef('page');
+  const labelStateByIdRef = useRef({});
+  const activeLabelIdRef = useRef(null);
+  const detectionIdCounterRef = useRef(0);
+  const croppedCacheRef = useRef(new Map());
   const resultsAccumulator = useRef([]);
   const pagesFinished = useRef(0);
   const pageFailuresRef = useRef(0);
@@ -338,6 +360,11 @@ function App() {
     pageThumbnailsRef.current = [];
     thumbnailPromisesRef.current.clear();
     totalPagesRef.current = 0;
+    pdfTotalPagesRef.current = 0;
+    scannedPageCountRef.current = 0;
+    isAppendingChunkRef.current = false;
+    activeLabelIdRef.current = null;
+    detectionIdCounterRef.current = 0;
     resultsAccumulator.current = [];
     pagesFinished.current = 0;
     pageFailuresRef.current = 0;
@@ -482,11 +509,13 @@ function App() {
 
       if (type === 'success') {
         const candidates = payload?.candidates || [];
-        const pageCandidates = candidates.map((c) => ({
+        const docPageTotal = pdfTotalPagesRef.current || totalPagesRef.current || 1;
+        const pageCandidates = candidates.map((c, localIdx) => ({
           ...c,
+          id: `label-p${pending.pageIndex + 1}-${localIdx + 1}-${++detectionIdCounterRef.current}`,
           pageIndex: pending.pageIndex,
           pageNum: pending.pageIndex + 1,
-          pageTotal: totalPagesRef.current,
+          pageTotal: docPageTotal,
           sourceType: pending.sourceType
         }));
         resultsAccumulator.current = [
@@ -512,7 +541,7 @@ function App() {
           pagesFinished.current >= totalPagesRef.current &&
           totalPagesRef.current > 0
         ) {
-          finalizeDetectionsRef.current?.();
+          finalizeDetectionsRef.current?.(isAppendingChunkRef.current);
         }
       } else {
         const workerErr = new Error(message || 'Detection Error');
@@ -545,7 +574,7 @@ function App() {
           pagesFinished.current >= totalPagesRef.current &&
           totalPagesRef.current > 0
         ) {
-          finalizeDetectionsRef.current?.();
+          finalizeDetectionsRef.current?.(isAppendingChunkRef.current);
         }
       }
     };
@@ -615,19 +644,91 @@ function App() {
     URL.revokeObjectURL(url);
   }, []);
 
+  const isUrlCached = useCallback((url) => {
+    if (!url) return false;
+    for (const entry of croppedCacheRef.current.values()) {
+      if (entry.url === url) return true;
+    }
+    return false;
+  }, []);
+
   const releaseProcessedImageUrl = useCallback(
     (nextUrl = null) => {
       const prevUrl = processedImageUrlRef.current;
       processedImageUrlRef.current = nextUrl;
-      if (prevUrl && prevUrl !== nextUrl) {
+      if (prevUrl && prevUrl !== nextUrl && !isUrlCached(prevUrl)) {
         revokeProcessedImageUrl(prevUrl);
+      }
+    },
+    [revokeProcessedImageUrl, isUrlCached]
+  );
+
+  const releaseCroppedCache = useCallback(() => {
+    for (const entry of croppedCacheRef.current.values()) {
+      revokeProcessedImageUrl(entry.url);
+    }
+    croppedCacheRef.current.clear();
+  }, [revokeProcessedImageUrl]);
+
+  const setCachedCropUrl = useCallback(
+    (labelId, url, savedRotationDeg, savedFitMode = fitModeRef.current) => {
+      if (!labelId || !url) return;
+      const prev = croppedCacheRef.current.get(labelId);
+      croppedCacheRef.current.set(labelId, {
+        url,
+        rotationDeg: savedRotationDeg,
+        fitMode: savedFitMode
+      });
+      if (
+        prev &&
+        prev.url !== url &&
+        processedImageUrlRef.current !== prev.url
+      ) {
+        revokeProcessedImageUrl(prev.url);
       }
     },
     [revokeProcessedImageUrl]
   );
 
+  const updateLabelState = useCallback((labelId, patch) => {
+    if (!labelId) return;
+    setLabelStateById((prev) => {
+      const next = {
+        ...prev,
+        [labelId]: {
+          rotationDeg: 0,
+          printed: false,
+          downloaded: false,
+          ...(prev[labelId] || {}),
+          ...patch
+        }
+      };
+      labelStateByIdRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const markLabelsState = useCallback((labelIds, patch) => {
+    if (!Array.isArray(labelIds) || labelIds.length === 0) return;
+    setLabelStateById((prev) => {
+      const next = { ...prev };
+      for (const id of labelIds) {
+        if (!id) continue;
+        next[id] = {
+          rotationDeg: 0,
+          printed: false,
+          downloaded: false,
+          ...(next[id] || {}),
+          ...patch
+        };
+      }
+      labelStateByIdRef.current = next;
+      return next;
+    });
+  }, []);
+
   const publishCanvasBlob = useCallback(
-    (canvas, seq, onSuccess) => {
+    (canvas, seq, onSuccess, cacheMeta = null) => {
       if (!canvas) return;
       canvas.toBlob((blob) => {
         if (!blob) return;
@@ -636,6 +737,14 @@ function App() {
           URL.revokeObjectURL(nextUrl);
           return;
         }
+        if (cacheMeta?.labelId) {
+          setCachedCropUrl(
+            cacheMeta.labelId,
+            nextUrl,
+            cacheMeta.rotationDeg || 0,
+            cacheMeta.fitMode || fitModeRef.current
+          );
+        }
         releaseProcessedImageUrl(nextUrl);
         setProcessedImage(nextUrl);
         if (onSuccess) {
@@ -643,11 +752,50 @@ function App() {
         }
       }, 'image/png');
     },
-    [releaseProcessedImageUrl]
+    [releaseProcessedImageUrl, setCachedCropUrl]
+  );
+
+  const drawCroppedToCanvas = useCallback(
+    (
+      targetCanvas,
+      source,
+      sx,
+      sy,
+      sw,
+      sh,
+      savedRotationDeg = 0,
+      mode = fitModeRef.current
+    ) => {
+      if (!targetCanvas) return false;
+      return Boolean(
+        renderCroppedLabelToCanvas(
+          targetCanvas,
+          { source, sx, sy, sw, sh },
+          {
+            rotationDeg: normalizeRotationDeg(savedRotationDeg),
+            fitMode: mode,
+            targetWidth: CONFIG.TARGET_WIDTH,
+            targetHeight: CONFIG.TARGET_HEIGHT
+          }
+        )
+      );
+    },
+    []
   );
 
   const drawCroppedOutput = useCallback(
-    (source, sx, sy, sw, sh, runId, seq, rotation = 0, mode = fitModeRef.current) => {
+    (
+      source,
+      sx,
+      sy,
+      sw,
+      sh,
+      runId,
+      seq,
+      labelId = null,
+      savedRotationDeg = 0,
+      mode = fitModeRef.current
+    ) => {
       const canvas = processedCanvasRef.current;
       if (!canvas) return false;
 
@@ -655,29 +803,36 @@ function App() {
       activeCropRef.current = cropSpec;
 
       const layout = renderCroppedLabelToCanvas(canvas, cropSpec, {
-        rotationDeg: rotation,
+        rotationDeg: savedRotationDeg,
         fitMode: mode,
         targetWidth: CONFIG.TARGET_WIDTH,
         targetHeight: CONFIG.TARGET_HEIGHT
       });
       if (!layout) return false;
 
-      publishCanvasBlob(canvas, seq, () => {
-        if (activeRunIdRef.current !== runId) return;
-        const wasProcessing = statusRef.current === 'processing';
-        setErrorMessage(null);
-        setStatus('success');
-        if (wasProcessing) {
-          const count = resultsAccumulator.current.length;
-          if (count === 1) {
-            announce('1 shipping label found. Ready to print or download.');
-          } else if (count > 1) {
-            announce(
-              `${count} shipping labels found. Showing Label #1. Ready to print or download.`
-            );
+      publishCanvasBlob(
+        canvas,
+        seq,
+        () => {
+          if (activeRunIdRef.current !== runId) return;
+          const wasProcessing = statusRef.current === 'processing';
+          setErrorMessage(null);
+          setStatus('success');
+          if (wasProcessing) {
+            const count = resultsAccumulator.current.length;
+            if (count === 1) {
+              announce('1 shipping label found. Ready to print or download.');
+            } else if (count > 1) {
+              announce(
+                `${count} shipping labels found. Showing Label #1. Ready to print or download.`
+              );
+            }
           }
-        }
-      });
+        },
+        labelId
+          ? { labelId, rotationDeg: savedRotationDeg, fitMode: mode }
+          : null
+      );
       return true;
     },
     [publishCanvasBlob, announce]
@@ -731,6 +886,13 @@ function App() {
         return null;
       }
 
+      for (const [cachedKey, cachedCanvas] of fullPageCanvasCacheRef.current.entries()) {
+        if (cachedKey !== pageIndex) {
+          cachedCanvas.width = 0;
+          cachedCanvas.height = 0;
+          fullPageCanvasCacheRef.current.delete(cachedKey);
+        }
+      }
       fullPageCanvasCacheRef.current.set(pageIndex, fullCanvas);
       return fullCanvas;
     } finally {
@@ -740,8 +902,88 @@ function App() {
     }
   }, []);
 
+  const renderDetectionBlobUrl = useCallback(
+    async (detection, savedRotationDeg, isStale) => {
+      if (!detection) return null;
+      const normalizedRot = normalizeRotationDeg(savedRotationDeg);
+      const activeFitMode = fitModeRef.current;
+      const cached = detection.id
+        ? croppedCacheRef.current.get(detection.id)
+        : null;
+      if (
+        cached &&
+        cached.rotationDeg === normalizedRot &&
+        cached.fitMode === activeFitMode
+      ) {
+        return cached.url;
+      }
+
+      const { boundingBox, pageIndex = 0, pageWidth, pageHeight, sourceType } =
+        detection;
+      const tempCanvas = document.createElement('canvas');
+      try {
+        let drawn = false;
+        if (sourceType === 'pdf' && pdfDocRef.current) {
+          const fullCanvas = await renderFullResPdfPage(pageIndex, isStale);
+          if (!fullCanvas || isStale()) return null;
+          const [sx, sy, sw, sh] = mapBoundingBoxToFullRes(
+            boundingBox,
+            pageWidth || fullCanvas.width,
+            pageHeight || fullCanvas.height,
+            fullCanvas.width,
+            fullCanvas.height
+          );
+          drawn = drawCroppedToCanvas(
+            tempCanvas,
+            fullCanvas,
+            sx,
+            sy,
+            sw,
+            sh,
+            normalizedRot
+          );
+        } else if (sourceImageRef.current) {
+          const img = sourceImageRef.current;
+          const fullWidth = img.naturalWidth || img.width;
+          const fullHeight = img.naturalHeight || img.height;
+          const [sx, sy, sw, sh] = mapBoundingBoxToFullRes(
+            boundingBox,
+            pageWidth || fullWidth,
+            pageHeight || fullHeight,
+            fullWidth,
+            fullHeight
+          );
+          drawn = drawCroppedToCanvas(
+            tempCanvas,
+            img,
+            sx,
+            sy,
+            sw,
+            sh,
+            normalizedRot
+          );
+        }
+
+        if (!drawn || isStale()) return null;
+        const url = await canvasToObjectUrl(tempCanvas, 'image/png');
+        if (isStale()) {
+          URL.revokeObjectURL(url);
+          return null;
+        }
+        if (detection.id) {
+          setCachedCropUrl(detection.id, url, normalizedRot, activeFitMode);
+        }
+        return url;
+      } finally {
+        tempCanvas.width = 0;
+        tempCanvas.height = 0;
+      }
+    },
+    [renderFullResPdfPage, drawCroppedToCanvas, setCachedCropUrl]
+  );
+
   const applyCrop = useCallback(
-    async (detection, index = 0) => {
+    async (detection, index = 0, overrideRotationDeg = null) => {
       if (!detection) return;
       const { boundingBox, pageIndex = 0, pageWidth, pageHeight, sourceType } =
         detection;
@@ -753,9 +995,27 @@ function App() {
         cropRequestIdRef.current !== cropReqId ||
         processedImageSeqRef.current !== seq;
 
+      const savedRotation =
+        overrideRotationDeg !== null
+          ? ((overrideRotationDeg % 360) + 360) % 360
+          : labelStateByIdRef.current[detection.id]?.rotationDeg || 0;
+
+      activeLabelIdRef.current = detection.id || null;
       setDetectionIndex(index);
-      rotationDegRef.current = 0;
-      setRotationDeg(0);
+      rotationDegRef.current = savedRotation;
+      setRotationDeg(savedRotation);
+
+      const cached = detection.id
+        ? croppedCacheRef.current.get(detection.id)
+        : null;
+      if (
+        cached &&
+        cached.rotationDeg === savedRotation &&
+        cached.fitMode === fitModeRef.current
+      ) {
+        releaseProcessedImageUrl(cached.url);
+        setProcessedImage(cached.url);
+      }
 
       const existingThumb =
         pageThumbnailsRef.current[pageIndex] || detection.pageSrc;
@@ -784,7 +1044,17 @@ function App() {
             fullCanvas.width,
             fullCanvas.height
           );
-          drawCroppedOutput(fullCanvas, sx, sy, sw, sh, runId, seq);
+          drawCroppedOutput(
+            fullCanvas,
+            sx,
+            sy,
+            sw,
+            sh,
+            runId,
+            seq,
+            detection.id,
+            savedRotation
+          );
         } else if (sourceImageRef.current) {
           const img = sourceImageRef.current;
           const fullWidth = img.naturalWidth || img.width;
@@ -796,7 +1066,17 @@ function App() {
             fullWidth,
             fullHeight
           );
-          drawCroppedOutput(img, sx, sy, sw, sh, runId, seq);
+          drawCroppedOutput(
+            img,
+            sx,
+            sy,
+            sw,
+            sh,
+            runId,
+            seq,
+            detection.id,
+            savedRotation
+          );
         } else {
           throw new Error('Source image is no longer available.');
         }
@@ -811,34 +1091,74 @@ function App() {
         setStatus('error');
       }
     },
-    [renderFullResPdfPage, drawCroppedOutput, announce]
+    [
+      renderFullResPdfPage,
+      drawCroppedOutput,
+      releaseProcessedImageUrl,
+      announce
+    ]
   );
 
-  const finalizeDetections = useCallback(() => {
-    const sorted = [...resultsAccumulator.current].sort(
-      (a, b) => b.confidence - a.confidence
-    );
-    const outcome = resolvePdfCompletionOutcome({
-      totalPages: totalPagesRef.current,
-      detectionsCount: sorted.length,
-      failedPages: pageFailuresRef.current,
-      lastWorkerError: lastWorkerErrorRef.current
-    });
-    if (outcome.kind === 'worker-error') {
-      announce('');
-      setErrorMessage(outcome.error);
-      setStatus('error');
-      return;
-    }
-    if (outcome.kind === 'no-label') {
-      announce('');
-      setErrorMessage(DEFAULT_ERROR_MESSAGE);
-      setStatus('error');
-      return;
-    }
-    setAllDetections(sorted);
-    applyCrop(sorted[0], 0);
-  }, [applyCrop, announce]);
+  const finalizeDetections = useCallback(
+    (isAppendingChunk = false) => {
+      isAppendingChunkRef.current = false;
+      setIsScanningMore(false);
+      if (pdfTotalPagesRef.current > 0) {
+        scannedPageCountRef.current = Math.min(
+          totalPagesRef.current,
+          pdfTotalPagesRef.current
+        );
+        setScannedPageCount(scannedPageCountRef.current);
+      }
+
+      const sorted = sortDetections(
+        resultsAccumulator.current,
+        sortModeRef.current
+      );
+      const outcome = resolvePdfCompletionOutcome({
+        totalPages: totalPagesRef.current,
+        detectionsCount: sorted.length,
+        failedPages: pageFailuresRef.current,
+        lastWorkerError: lastWorkerErrorRef.current
+      });
+      if (outcome.kind === 'worker-error') {
+        announce('');
+        setErrorMessage(outcome.error);
+        setStatus('error');
+        return;
+      }
+      if (outcome.kind === 'no-label') {
+        announce('');
+        setErrorMessage(
+          pdfTotalPagesRef.current > scannedPageCountRef.current
+            ? {
+                title: 'No shipping labels found in scanned pages',
+                detail: `Scanned ${scannedPageCountRef.current} of ${pdfTotalPagesRef.current} pages without finding a shipping label. Scan the next pages to continue.`
+              }
+            : DEFAULT_ERROR_MESSAGE
+        );
+        setStatus('error');
+        return;
+      }
+
+      setAllDetections(sorted);
+      if (isAppendingChunk && activeLabelIdRef.current) {
+        const preservedIdx = sorted.findIndex(
+          (item) => item.id === activeLabelIdRef.current
+        );
+        if (preservedIdx >= 0) {
+          setDetectionIndex(preservedIdx);
+          setStatus('success');
+          announce(
+            `Scanned ${scannedPageCountRef.current} of ${pdfTotalPagesRef.current} pages. ${sorted.length} shipping labels found in total.`
+          );
+          return;
+        }
+      }
+      applyCrop(sorted[0], 0);
+    },
+    [applyCrop, announce]
+  );
 
   useEffect(() => {
     finalizeDetectionsRef.current = finalizeDetections;
@@ -918,12 +1238,14 @@ function App() {
   useEffect(() => {
     return () => {
       processedImageSeqRef.current += 1;
+      releaseCroppedCache();
       releaseProcessedImageUrl(null);
     };
-  }, [releaseProcessedImageUrl]);
+  }, [releaseCroppedCache, releaseProcessedImageUrl]);
 
   const clearWorkingState = useCallback(() => {
     processedImageSeqRef.current += 1;
+    releaseCroppedCache();
     releaseProcessedImageUrl(null);
     setOriginalImage(null);
     setProcessedImage(null);
@@ -932,6 +1254,14 @@ function App() {
     candidateOptionRefs.current = [];
     rotationDegRef.current = 0;
     setRotationDeg(0);
+    setSortMode('page');
+    sortModeRef.current = 'page';
+    setLabelStateById({});
+    labelStateByIdRef.current = {};
+    setPdfTotalPages(0);
+    setScannedPageCount(0);
+    setIsScanningMore(false);
+    setIsBatchExporting(false);
     fitModeRef.current = FIT_MODES.FIT;
     setFitMode(FIT_MODES.FIT);
     setScanningProgress({ current: 0, total: 0 });
@@ -943,7 +1273,12 @@ function App() {
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
-  }, [releaseProcessedImageUrl, rejectPendingWorkerRequests, releaseDocumentResources]);
+  }, [
+    releaseCroppedCache,
+    releaseProcessedImageUrl,
+    rejectPendingWorkerRequests,
+    releaseDocumentResources
+  ]);
 
   const reset = useCallback(() => {
     activeRunIdRef.current += 1;
@@ -1087,44 +1422,14 @@ function App() {
     [sendImageDataToWorker]
   );
 
-  const processPdf = useCallback(
-    async (file, runId) => {
-      const arrayBuffer = await file.arrayBuffer();
-      if (activeRunIdRef.current !== runId) throw createAbortError();
-
-      const pdf = await pdfjsLib.getDocument({
-        data: arrayBuffer,
-        isEvalSupported: false
-      }).promise;
-
-      if (activeRunIdRef.current !== runId) {
-        if (pdf && typeof pdf.destroy === 'function') {
-          Promise.resolve(pdf.destroy()).catch(() => {});
-        }
-        throw createAbortError();
-      }
-
-      pdfDocRef.current = pdf;
-
-      const totalPages = Math.min(pdf.numPages || 0, MAX_PDF_PAGES);
-      if (totalPages === 0) {
-        throw new Error('The uploaded PDF contains no pages.');
-      }
-
-      totalPagesRef.current = totalPages;
-      sourceTypeRef.current = 'pdf';
-      setSourcePageCount(totalPages);
-      setScanningProgress({ current: 0, total: totalPages });
-      if (totalPages > 1) {
-        announce(`Scanning ${totalPages} pages. Page 1 of ${totalPages}.`);
-      }
-      pageThumbnailsRef.current = new Array(totalPages);
-
+  const scanPdfPageRange = useCallback(
+    async (pdf, startPage, endPage, runId) => {
+      const batchPageCount = Math.max(0, endPage - startPage + 1);
       const pagePromises = [];
       let failedPageCount = 0;
       let lastPageError = null;
 
-      for (let i = 1; i <= totalPages; i++) {
+      for (let i = startPage; i <= endPage; i++) {
         if (activeRunIdRef.current !== runId) throw createAbortError();
 
         const pageIndex = i - 1;
@@ -1219,8 +1524,8 @@ function App() {
       }
       if (
         resultsAccumulator.current.length === 0 &&
-        failedPageCount >= totalPages &&
-        totalPages > 0
+        failedPageCount >= batchPageCount &&
+        batchPageCount > 0
       ) {
         throw (
           lastPageError ||
@@ -1228,8 +1533,87 @@ function App() {
         );
       }
     },
-    [sendImageDataToWorker, announce]
+    [sendImageDataToWorker]
   );
+
+  const processPdf = useCallback(
+    async (file, runId) => {
+      const arrayBuffer = await file.arrayBuffer();
+      if (activeRunIdRef.current !== runId) throw createAbortError();
+
+      const pdf = await pdfjsLib.getDocument({
+        data: arrayBuffer,
+        isEvalSupported: false
+      }).promise;
+
+      if (activeRunIdRef.current !== runId) {
+        if (pdf && typeof pdf.destroy === 'function') {
+          Promise.resolve(pdf.destroy()).catch(() => {});
+        }
+        throw createAbortError();
+      }
+
+      pdfDocRef.current = pdf;
+
+      const docTotalPages = pdf.numPages || 0;
+      if (docTotalPages === 0) {
+        throw new Error('The uploaded PDF contains no pages.');
+      }
+
+      const initialBatchEnd = Math.min(docTotalPages, PDF_PAGE_BATCH_SIZE);
+      pdfTotalPagesRef.current = docTotalPages;
+      scannedPageCountRef.current = 0;
+      isAppendingChunkRef.current = false;
+      sourceTypeRef.current = 'pdf';
+      setSourcePageCount(docTotalPages);
+      setPdfTotalPages(docTotalPages);
+      setScannedPageCount(0);
+
+      totalPagesRef.current = initialBatchEnd;
+      setScanningProgress({ current: 0, total: initialBatchEnd });
+      if (initialBatchEnd > 1) {
+        announce(
+          docTotalPages > initialBatchEnd
+            ? `Scanning pages 1 to ${initialBatchEnd} of ${docTotalPages}.`
+            : `Scanning ${initialBatchEnd} pages. Page 1 of ${initialBatchEnd}.`
+        );
+      }
+      pageThumbnailsRef.current = new Array(docTotalPages);
+
+      await scanPdfPageRange(pdf, 1, initialBatchEnd, runId);
+    },
+    [scanPdfPageRange, announce]
+  );
+
+  const handleScanNextPages = useCallback(async () => {
+    const pdf = pdfDocRef.current;
+    if (!pdf || isScanningMore) return;
+    const currentScanned = scannedPageCountRef.current;
+    const docTotal = pdfTotalPagesRef.current;
+    if (currentScanned >= docTotal) return;
+
+    const runId = activeRunIdRef.current;
+    const startPage = currentScanned + 1;
+    const endPage = Math.min(currentScanned + PDF_PAGE_BATCH_SIZE, docTotal);
+
+    setIsScanningMore(true);
+    isAppendingChunkRef.current = true;
+    pagesFinished.current = currentScanned;
+    totalPagesRef.current = endPage;
+    setScanningProgress({ current: currentScanned, total: endPage });
+    announce(`Scanning pages ${startPage} to ${endPage} of ${docTotal}.`);
+
+    try {
+      await scanPdfPageRange(pdf, startPage, endPage, runId);
+    } catch (err) {
+      if (err?.name === 'AbortError' || activeRunIdRef.current !== runId) {
+        return;
+      }
+      setIsScanningMore(false);
+      isAppendingChunkRef.current = false;
+      announce('Could not scan additional PDF pages.');
+    }
+  }, [isScanningMore, scanPdfPageRange, announce]);
 
   const processFile = useCallback(
     async (uploadedFile) => {
@@ -1458,7 +1842,19 @@ function App() {
       if (!layout) return false;
 
       const seq = ++processedImageSeqRef.current;
-      publishCanvasBlob(canvas, seq);
+      const activeId = activeLabelIdRef.current;
+      publishCanvasBlob(
+        canvas,
+        seq,
+        null,
+        activeId
+          ? {
+              labelId: activeId,
+              rotationDeg: nextRotation,
+              fitMode: nextFitMode
+            }
+          : null
+      );
       return true;
     },
     [publishCanvasBlob]
@@ -1469,6 +1865,10 @@ function App() {
     const nextRotation = normalizeRotationDeg(rotationDegRef.current + angle);
     rotationDegRef.current = nextRotation;
     setRotationDeg(nextRotation);
+    const activeId = activeLabelIdRef.current;
+    if (activeId) {
+      updateLabelState(activeId, { rotationDeg: nextRotation });
+    }
     if (!rerenderActiveCrop(nextRotation, fitModeRef.current)) return;
 
     announce(
@@ -1479,13 +1879,17 @@ function App() {
   };
 
   const handleResetRotation = () => {
+    const activeDetection = allDetections[detectionIndex];
+    if (activeDetection?.id) {
+      updateLabelState(activeDetection.id, { rotationDeg: 0 });
+    }
     if (activeCropRef.current) {
       rotationDegRef.current = 0;
       setRotationDeg(0);
       rerenderActiveCrop(0, fitModeRef.current);
       announce('Label orientation reset to 0 degrees.');
-    } else if (allDetections[detectionIndex]) {
-      applyCrop(allDetections[detectionIndex], detectionIndex);
+    } else if (activeDetection) {
+      applyCrop(activeDetection, detectionIndex, 0);
       announce('Label orientation reset to 0 degrees.');
     }
   };
@@ -1502,6 +1906,27 @@ function App() {
       nextMode === FIT_MODES.FIT
         ? 'Fit Ratio enabled. Aspect ratio locked for 4 by 6 thermal printing.'
         : 'Fill 4 by 6 enabled. Label scaled edge to edge.'
+    );
+  };
+
+  const handleSortModeChange = (nextMode) => {
+    if (nextMode === sortMode) return;
+    sortModeRef.current = nextMode;
+    setSortMode(nextMode);
+    const reordered = sortDetections(resultsAccumulator.current, nextMode);
+    const activeId = activeLabelIdRef.current;
+    const nextIdx = activeId
+      ? Math.max(
+          0,
+          reordered.findIndex((item) => item.id === activeId)
+        )
+      : 0;
+    setAllDetections(reordered);
+    setDetectionIndex(nextIdx);
+    announce(
+      nextMode === 'page'
+        ? 'Sorted labels in ascending page order.'
+        : 'Sorted labels by detection confidence.'
     );
   };
 
@@ -1539,6 +1964,8 @@ function App() {
     isMountedRef.current = true;
     const handleAfterPrint = () => {
       document.documentElement.removeAttribute(PRINT_ACTIVE_ATTR);
+      setBatchPrintImages(null);
+      batchPrintImageRefs.current = [];
       releaseAllPrintPins();
     };
     window.addEventListener('afterprint', handleAfterPrint);
@@ -1557,6 +1984,8 @@ function App() {
 
     const printUrl = processedImage;
     isPreparingPrintRef.current = true;
+    setBatchPrintImages(null);
+    batchPrintImageRefs.current = [];
     pinPrintUrl(printUrl);
 
     try {
@@ -1570,6 +1999,10 @@ function App() {
         return;
       }
 
+      if (activeLabelIdRef.current) {
+        updateLabelState(activeLabelIdRef.current, { printed: true });
+      }
+
       document.documentElement.setAttribute(PRINT_ACTIVE_ATTR, 'true');
       isPreparingPrintRef.current = false;
       window.print();
@@ -1581,11 +2014,170 @@ function App() {
     }
   };
 
+  const handlePrintAll = async () => {
+    if (
+      status !== 'success' ||
+      allDetections.length === 0 ||
+      isBatchExporting ||
+      isPreparingPrintRef.current
+    ) {
+      return;
+    }
+
+    const runId = activeRunIdRef.current;
+    const isStale = () =>
+      activeRunIdRef.current !== runId || !isMountedRef.current;
+
+    isPreparingPrintRef.current = true;
+    setIsBatchExporting(true);
+    const pinnedUrls = [];
+
+    try {
+      const renderedEntries = [];
+      for (let i = 0; i < allDetections.length; i++) {
+        if (isStale()) {
+          pinnedUrls.forEach(releasePrintUrl);
+          return;
+        }
+        const cand = allDetections[i];
+        const savedRot = labelStateByIdRef.current[cand.id]?.rotationDeg || 0;
+        const url = await renderDetectionBlobUrl(cand, savedRot, isStale);
+        if (url) {
+          pinPrintUrl(url);
+          pinnedUrls.push(url);
+          renderedEntries.push({
+            id: cand.id || `${cand.pageNum || 1}-${i}`,
+            src: url,
+            alt: `4x6 Thermal Label #${i + 1} (Page ${cand.pageNum || 1})`,
+            candId: cand.id
+          });
+        }
+      }
+
+      if (isStale() || renderedEntries.length === 0) {
+        pinnedUrls.forEach(releasePrintUrl);
+        return;
+      }
+
+      batchPrintImageRefs.current = new Array(renderedEntries.length);
+      setBatchPrintImages(renderedEntries);
+
+      await new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve))
+      );
+
+      if (isStale()) {
+        setBatchPrintImages(null);
+        pinnedUrls.forEach(releasePrintUrl);
+        return;
+      }
+
+      const readyResults = await Promise.all(
+        batchPrintImageRefs.current.map((imgEl) => waitForImageReady(imgEl))
+      );
+
+      if (isStale() || readyResults.some((ready) => !ready)) {
+        setBatchPrintImages(null);
+        pinnedUrls.forEach(releasePrintUrl);
+        return;
+      }
+
+      markLabelsState(
+        renderedEntries.map(({ candId }) => candId).filter(Boolean),
+        { printed: true }
+      );
+      announce(`Prepared ${renderedEntries.length} labels for printing.`);
+
+      document.documentElement.setAttribute(PRINT_ACTIVE_ATTR, 'true');
+      isPreparingPrintRef.current = false;
+      window.print();
+    } catch {
+      document.documentElement.removeAttribute(PRINT_ACTIVE_ATTR);
+      setBatchPrintImages(null);
+      pinnedUrls.forEach(releasePrintUrl);
+    } finally {
+      isPreparingPrintRef.current = false;
+      setIsBatchExporting(false);
+    }
+  };
+
+  const handleDownloadSingle = () => {
+    if (status !== 'success' || !processedImage) return;
+    const filename = buildLabelFilename(
+      sourceFileName,
+      activeCand?.pageNum || 1,
+      activeDetectionIndex + 1
+    );
+    const link = document.createElement('a');
+    link.href = processedImage;
+    link.download = filename;
+    link.click();
+    if (activeCand?.id) {
+      updateLabelState(activeCand.id, { downloaded: true });
+    }
+  };
+
+  const handleDownloadAll = async () => {
+    if (status !== 'success' || allDetections.length === 0 || isBatchExporting) {
+      return;
+    }
+    const runId = activeRunIdRef.current;
+    const isStale = () => activeRunIdRef.current !== runId;
+    setIsBatchExporting(true);
+    try {
+      const downloadedIds = [];
+      for (let i = 0; i < allDetections.length; i++) {
+        if (isStale()) return;
+        const cand = allDetections[i];
+        const savedRot = labelStateByIdRef.current[cand.id]?.rotationDeg || 0;
+        const url = await renderDetectionBlobUrl(cand, savedRot, isStale);
+        if (!url || isStale()) continue;
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = buildLabelFilename(
+          sourceFileName,
+          cand.pageNum || 1,
+          i + 1
+        );
+        link.click();
+        downloadedIds.push(cand.id);
+        if (i < allDetections.length - 1) {
+          await new Promise((resolve) => setTimeout(resolve, 150));
+        }
+      }
+      if (downloadedIds.length > 0 && !isStale()) {
+        markLabelsState(downloadedIds, { downloaded: true });
+        announce(`Downloaded ${downloadedIds.length} label PNG files.`);
+      }
+    } finally {
+      setIsBatchExporting(false);
+    }
+  };
+
   const activeDetectionIndex =
     detectionIndex >= 0 && detectionIndex < allDetections.length
       ? detectionIndex
       : 0;
   const activeCand = allDetections[activeDetectionIndex] || null;
+  const bestMatchId = findBestMatchId(allDetections);
+  const hasMorePdfPages =
+    pdfTotalPages > 0 && scannedPageCount < pdfTotalPages;
+  const remainingPdfPages = Math.max(0, pdfTotalPages - scannedPageCount);
+  const batchProgress = getBatchProgressSummary(allDetections, labelStateById);
+  const isMultiLabelBatch = allDetections.length > 1;
+  const activeDownloadFilename = activeCand
+    ? buildLabelFilename(
+        sourceFileName,
+        activeCand.pageNum || 1,
+        activeDetectionIndex + 1
+      )
+    : '';
+  const fitModeLabel = fitMode === FIT_MODES.FIT ? 'FIT LOCKED' : 'FILL 4×6';
+  const stageMetaText = isMultiLabelBatch
+    ? `4" × 6" · LABEL ${activeDetectionIndex + 1} OF ${allDetections.length} · ${fitModeLabel} · ${
+        rotationDeg > 0 ? `ROTATED ${rotationDeg}°` : 'READY TO PRINT'
+      }`
+    : `4" × 6" · ${fitModeLabel} · ${rotationDeg > 0 ? `ROTATED ${rotationDeg}°` : 'READY TO PRINT'}`;
 
   const loadModalPage = useCallback(
     async (pageIndex) => {
@@ -2010,51 +2602,149 @@ function App() {
                   </div>
                 </div>
 
+                {hasMorePdfPages && (
+                  <div className="batch-scan-banner" role="status">
+                    <span className="batch-scan-banner-text">
+                      {isScanningMore ? (
+                        <>
+                          Scanning page{' '}
+                          {Math.min(
+                            scanningProgress.current + 1,
+                            scanningProgress.total
+                          )}{' '}
+                          of {pdfTotalPages}…
+                        </>
+                      ) : (
+                        <>
+                          {scannedPageCount} of {pdfTotalPages} pages scanned{' '}
+                          <span className="batch-scan-remaining">
+                            ({remainingPdfPages}{' '}
+                            {remainingPdfPages === 1 ? 'page' : 'pages'}{' '}
+                            remaining)
+                          </span>
+                        </>
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      className="kraft-btn batch-scan-more-btn"
+                      onClick={handleScanNextPages}
+                      disabled={isScanningMore}
+                    >
+                      {isScanningMore
+                        ? 'Scanning…'
+                        : `Scan Next ${PDF_PAGE_BATCH_SIZE} Pages`}
+                    </button>
+                  </div>
+                )}
+
                 <div className="candidate-strip">
-                  <span id="candidate-strip-heading" className="strip-heading">
-                    Found Labels ({allDetections.length}):
-                  </span>
+                  <div className="candidate-strip-header">
+                    <span id="candidate-strip-heading" className="strip-heading">
+                      Found Labels ({allDetections.length}):
+                    </span>
+                    {isMultiLabelBatch && (
+                      <div className="candidate-strip-controls">
+                        <span className="batch-progress-meta">
+                          {batchProgress.printedCount > 0 ||
+                          batchProgress.savedCount === 0
+                            ? `${batchProgress.printedCount} of ${batchProgress.total} printed`
+                            : `${batchProgress.savedCount} of ${batchProgress.total} saved`}
+                        </span>
+                        <div
+                          className="sort-toggle"
+                          role="group"
+                          aria-label="Sort labels"
+                        >
+                          <button
+                            type="button"
+                            className="sort-toggle-btn"
+                            aria-pressed={sortMode === 'page'}
+                            onClick={() => handleSortModeChange('page')}
+                          >
+                            Page Order
+                          </button>
+                          <button
+                            type="button"
+                            className="sort-toggle-btn"
+                            aria-pressed={sortMode === 'confidence'}
+                            onClick={() => handleSortModeChange('confidence')}
+                          >
+                            Confidence
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                   <div
                     className="candidate-listbox"
                     role="listbox"
                     aria-labelledby="candidate-strip-heading"
                   >
-                    {allDetections.map((cand, idx) => (
-                      <button
-                        key={`${cand.pageNum}-${idx}`}
-                        ref={(el) => {
-                          candidateOptionRefs.current[idx] = el;
-                        }}
-                        type="button"
-                        role="option"
-                        aria-selected={idx === activeDetectionIndex}
-                        tabIndex={idx === activeDetectionIndex ? 0 : -1}
-                        className="cand-btn"
-                        onClick={() => {
-                          applyCrop(cand, idx);
-                          announce(
-                            `Selected Label #${idx + 1} of ${allDetections.length}, page ${cand.pageNum || 1} of ${cand.pageTotal || 1}.`
-                          );
-                        }}
-                        onKeyDown={(event) =>
-                          handleCandidateOptionKeyDown(event, idx)
-                        }
-                      >
-                        <div>
-                          <span className="cand-meta-primary">
-                            Label #{idx + 1} · Page {cand.pageNum || 1} of{' '}
-                            {cand.pageTotal || 1}
-                          </span>
-                        </div>
-                        <span className="cand-score-pill">
-                          {cand.isManual
-                            ? 'Manual Crop'
-                            : idx === 0
-                              ? `Best Match · ${Math.round(cand.confidence * 100)}%`
-                              : `${Math.round(cand.confidence * 100)}% Match`}
-                        </span>
-                      </button>
-                    ))}
+                    {allDetections.map((cand, idx) => {
+                      const candState = cand.id
+                        ? labelStateById[cand.id]
+                        : null;
+                      const candRot = candState?.rotationDeg || 0;
+                      const isPrinted = Boolean(candState?.printed);
+                      const isSaved = Boolean(candState?.downloaded);
+                      const isBestMatch = cand.id === bestMatchId;
+                      return (
+                        <button
+                          key={cand.id || `${cand.pageNum}-${idx}`}
+                          ref={(el) => {
+                            candidateOptionRefs.current[idx] = el;
+                          }}
+                          type="button"
+                          role="option"
+                          aria-selected={idx === activeDetectionIndex}
+                          tabIndex={idx === activeDetectionIndex ? 0 : -1}
+                          className="cand-btn"
+                          onClick={() => {
+                            applyCrop(cand, idx);
+                            announce(
+                              `Selected Label #${idx + 1} of ${allDetections.length}, page ${cand.pageNum || 1} of ${cand.pageTotal || 1}.`
+                            );
+                          }}
+                          onKeyDown={(event) =>
+                            handleCandidateOptionKeyDown(event, idx)
+                          }
+                        >
+                          <div>
+                            <span className="cand-meta-primary">
+                              Label #{idx + 1} · Page {cand.pageNum || 1} of{' '}
+                              {cand.pageTotal || 1}
+                            </span>
+                          </div>
+                          <div className="cand-badges">
+                            {candRot > 0 && (
+                              <span className="cand-rotation-badge">
+                                {candRot}°
+                              </span>
+                            )}
+                            {isPrinted ? (
+                              <span className="cand-status-badge">Printed</span>
+                            ) : isSaved ? (
+                              <span className="cand-status-badge">Saved</span>
+                            ) : (
+                              <span
+                                className={
+                                  cand.isManual || isBestMatch
+                                    ? 'cand-score-pill'
+                                    : 'cand-score-pill cand-score-pill-neutral'
+                                }
+                              >
+                                {cand.isManual
+                                  ? 'Manual Crop'
+                                  : isBestMatch
+                                    ? `Best Match · ${Math.round(cand.confidence * 100)}%`
+                                    : `${Math.round(cand.confidence * 100)}% Match`}
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               </>
@@ -2067,6 +2757,20 @@ function App() {
                 </h3>
                 <p>{errorMessage?.detail || DEFAULT_ERROR_MESSAGE.detail}</p>
                 <div className="source-actions-row">
+                  {hasMorePdfPages && (
+                    <button
+                      type="button"
+                      className="kraft-btn-primary"
+                      onClick={handleScanNextPages}
+                      disabled={isScanningMore}
+                    >
+                      <span>
+                        {isScanningMore
+                          ? 'Scanning…'
+                          : `Scan Next ${PDF_PAGE_BATCH_SIZE} Pages`}
+                      </span>
+                    </button>
+                  )}
                   {sourcePageCount > 0 && (
                     <button
                       type="button"
@@ -2113,7 +2817,7 @@ function App() {
           className="zone-stage"
           titleId="zoneStageTitle"
           title="STEP 2 · YOUR 4×6 LABEL"
-          meta={`4" × 6" · ${fitMode === FIT_MODES.FIT ? 'FIT LOCKED' : 'FILL 4×6'} · ${rotationDeg > 0 ? `ROTATED ${rotationDeg}°` : 'READY TO PRINT'}`}
+          meta={stageMetaText}
         >
 
           <canvas ref={processedCanvasRef} style={{ display: 'none' }} />
@@ -2209,31 +2913,87 @@ function App() {
               </div>
             </div>
 
-            <div className="export-group">
-              <button
-                type="button"
-                className="kraft-btn"
-                onClick={handlePrint}
-                disabled={status !== 'success' || !processedImage}
-              >
-                <Printer size={15} />
-                <span>Print 4×6 Label</span>
-              </button>
-              <button
-                type="button"
-                className="kraft-btn-primary"
-                disabled={status !== 'success' || !processedImage}
-                onClick={() => {
-                  if (status !== 'success' || !processedImage) return;
-                  const link = document.createElement('a');
-                  link.href = processedImage;
-                  link.download = `label_4x6_${Date.now()}.png`;
-                  link.click();
-                }}
-              >
-                <Download size={16} />
-                <span>Download 4×6 PNG</span>
-              </button>
+            <div className="export-controls-stack">
+              <div className="export-group">
+                {isMultiLabelBatch ? (
+                  <>
+                    <button
+                      type="button"
+                      className="kraft-btn-primary"
+                      onClick={handlePrintAll}
+                      disabled={
+                        status !== 'success' ||
+                        !processedImage ||
+                        isBatchExporting
+                      }
+                    >
+                      <Printer size={15} />
+                      <span>
+                        {isBatchExporting
+                          ? 'Preparing…'
+                          : `Print All (${allDetections.length})`}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="kraft-btn"
+                      onClick={handlePrint}
+                      disabled={status !== 'success' || !processedImage}
+                    >
+                      <Printer size={15} />
+                      <span>Print 4×6 Label</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="kraft-btn"
+                      disabled={status !== 'success' || !processedImage}
+                      onClick={handleDownloadSingle}
+                    >
+                      <Download size={15} />
+                      <span>Download 4×6 PNG</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="kraft-btn"
+                      disabled={
+                        status !== 'success' ||
+                        !processedImage ||
+                        isBatchExporting
+                      }
+                      onClick={handleDownloadAll}
+                    >
+                      <Download size={15} />
+                      <span>Download All</span>
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="kraft-btn"
+                      onClick={handlePrint}
+                      disabled={status !== 'success' || !processedImage}
+                    >
+                      <Printer size={15} />
+                      <span>Print 4×6 Label</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="kraft-btn-primary"
+                      disabled={status !== 'success' || !processedImage}
+                      onClick={handleDownloadSingle}
+                    >
+                      <Download size={16} />
+                      <span>Download 4×6 PNG</span>
+                    </button>
+                  </>
+                )}
+              </div>
+              {status === 'success' && activeDownloadFilename && (
+                <span className="export-filename-caption">
+                  {activeDownloadFilename}
+                </span>
+              )}
             </div>
           </div>
         </WorkbenchSection>
@@ -2254,14 +3014,29 @@ function App() {
         )}
       </div>
 
-      {status === 'success' && processedImage && (
+      {status === 'success' && (batchPrintImages?.length > 0 || processedImage) && (
         <div className="print-sheet" aria-hidden="true">
-          <img
-            ref={printImageRef}
-            src={processedImage}
-            alt="Cropped 4x6 thermal shipping label"
-            className="print-sheet-img"
-          />
+          {batchPrintImages?.length > 0 ? (
+            batchPrintImages.map((entry, idx) => (
+              <div key={entry.id || idx} className="print-page">
+                <img
+                  ref={(el) => {
+                    batchPrintImageRefs.current[idx] = el;
+                  }}
+                  src={entry.src}
+                  alt={entry.alt}
+                  className="print-sheet-img"
+                />
+              </div>
+            ))
+          ) : (
+            <img
+              ref={printImageRef}
+              src={processedImage}
+              alt="Cropped 4x6 thermal shipping label"
+              className="print-sheet-img"
+            />
+          )}
         </div>
       )}
     </>
