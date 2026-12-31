@@ -115,8 +115,9 @@ section.zone-intake .source-sheet-preview .sheet-thumb {
   fill: var(--secondary-3);
   fill-opacity: 0.36;
   stroke: var(--secondary-9);
-  stroke-width: 34px;
-  stroke-dasharray: 64 28;
+  stroke-width: 2px;
+  stroke-dasharray: 4 2;
+  vector-effect: non-scaling-stroke;
 }
 
 section.zone-intake .source-sheet-preview .sheet-bbox-badge {

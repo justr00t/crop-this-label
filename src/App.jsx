@@ -15,6 +15,13 @@ import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 import modelUrl from './assets/label-model.onnx';
 import { BrandLogo } from './components/BrandLogo';
+import {
+  DETECTION_SIZE,
+  computeDetectionScale,
+  mapBoundingBoxToFullRes,
+  extractDetectionImageData,
+  canvasToObjectUrl
+} from './utils/pdfPipeline';
 import './App.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -100,20 +107,6 @@ function validateUploadedFile(file) {
   return { ok: true, isPdf: ext === '.pdf' };
 }
 
-function computeBoundedDimensions(width, height) {
-  if (!width || !height) {
-    return { width: 0, height: 0, scale: 0 };
-  }
-  const edgeScale = Math.min(1, MAX_CANVAS_EDGE / width, MAX_CANVAS_EDGE / height);
-  const pixelScale = Math.min(1, Math.sqrt(MAX_CANVAS_PIXELS / (width * height)));
-  const scale = Math.min(edgeScale, pixelScale);
-  return {
-    width: Math.max(1, Math.floor(width * scale)),
-    height: Math.max(1, Math.floor(height * scale)),
-    scale
-  };
-}
-
 function computeBoundedPdfScale(baseWidth, baseHeight, desiredScale = PDF_RENDER_SCALE) {
   if (!baseWidth || !baseHeight) return 1.0;
   const maxEdgeScale = Math.min(MAX_CANVAS_EDGE / baseWidth, MAX_CANVAS_EDGE / baseHeight);
@@ -156,24 +149,67 @@ function App() {
   const disableSimdRef = useRef(false);
   const modelAbortControllerRef = useRef(null);
   const rejectWorkerInitRef = useRef(null);
-  const pendingWorkerRequestRef = useRef(null);
+  const pendingWorkerRequestsRef = useRef(new Map());
   const requestIdCounterRef = useRef(0);
   const activeRunIdRef = useRef(0);
+  const cropRequestIdRef = useRef(0);
   const fileInputRef = useRef(null);
   const processedCanvasRef = useRef(null);
   const processedImageUrlRef = useRef(null);
   const processedImageSeqRef = useRef(0);
   const pendingPrintUrlsRef = useRef(new Map());
   const deferredRevokeUrlsRef = useRef(new Set());
-  const pageImagesRef = useRef([]);
+  const pdfDocRef = useRef(null);
+  const fullPageCanvasCacheRef = useRef(new Map());
+  const pageThumbnailsRef = useRef([]);
+  const thumbnailPromisesRef = useRef(new Map());
+  const objectUrlsRef = useRef([]);
+  const sourceImageRef = useRef(null);
+  const totalPagesRef = useRef(0);
   const resultsAccumulator = useRef([]);
   const pagesFinished = useRef(0);
+  const finalizeDetectionsRef = useRef(null);
 
   const toggleTheme = () => {
     const next = theme === 'dark' ? 'light' : 'dark';
     setTheme(next);
     document.documentElement.setAttribute('data-theme', next);
   };
+
+  const releaseDocumentResources = useCallback(() => {
+    cropRequestIdRef.current += 1;
+
+    const existingPdf = pdfDocRef.current;
+    pdfDocRef.current = null;
+    if (existingPdf && typeof existingPdf.destroy === 'function') {
+      Promise.resolve(existingPdf.destroy()).catch(() => {});
+    }
+
+    for (const canvas of fullPageCanvasCacheRef.current.values()) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+    fullPageCanvasCacheRef.current.clear();
+
+    for (const url of objectUrlsRef.current) {
+      URL.revokeObjectURL(url);
+    }
+    objectUrlsRef.current = [];
+
+    sourceImageRef.current = null;
+    pageThumbnailsRef.current = [];
+    thumbnailPromisesRef.current.clear();
+    totalPagesRef.current = 0;
+    resultsAccumulator.current = [];
+    pagesFinished.current = 0;
+  }, []);
+
+  const rejectPendingWorkerRequests = useCallback(() => {
+    for (const pending of pendingWorkerRequestsRef.current.values()) {
+      pending.reject(createAbortError());
+    }
+    pendingWorkerRequestsRef.current.clear();
+  }, []);
 
   const spawnWorker = useCallback(function spawn() {
     if (modelAbortControllerRef.current) {
@@ -268,16 +304,58 @@ function App() {
         return;
       }
 
-      const pending = pendingWorkerRequestRef.current;
-      if (!pending || (requestId !== undefined && pending.requestId !== requestId)) {
+      const pending = pendingWorkerRequestsRef.current.get(requestId);
+      if (!pending) {
+        return;
+      }
+      pendingWorkerRequestsRef.current.delete(requestId);
+
+      if (activeRunIdRef.current !== pending.runId) {
+        pending.reject(createAbortError());
         return;
       }
 
-      pendingWorkerRequestRef.current = null;
       if (type === 'success') {
+        const candidates = payload?.candidates || [];
+        const pageCandidates = candidates.map((c) => ({
+          ...c,
+          pageIndex: pending.pageIndex,
+          pageNum: pending.pageIndex + 1,
+          pageTotal: totalPagesRef.current,
+          sourceType: pending.sourceType
+        }));
+        resultsAccumulator.current = [
+          ...resultsAccumulator.current,
+          ...pageCandidates
+        ];
+        pagesFinished.current += 1;
+        setScanningProgress({
+          current: pagesFinished.current,
+          total: totalPagesRef.current
+        });
         pending.resolve(payload);
+
+        if (
+          pagesFinished.current >= totalPagesRef.current &&
+          totalPagesRef.current > 0
+        ) {
+          finalizeDetectionsRef.current?.();
+        }
       } else {
+        pagesFinished.current += 1;
+        setScanningProgress({
+          current: pagesFinished.current,
+          total: totalPagesRef.current
+        });
         pending.reject(new Error(message || 'Detection Error'));
+
+        if (
+          pending.sourceType === 'pdf' &&
+          pagesFinished.current >= totalPagesRef.current &&
+          totalPagesRef.current > 0
+        ) {
+          finalizeDetectionsRef.current?.();
+        }
       }
     };
 
@@ -285,11 +363,10 @@ function App() {
       settleReject(
         createInitError('Label detection worker encountered an error.')
       );
-      const pending = pendingWorkerRequestRef.current;
-      if (pending) {
-        pendingWorkerRequestRef.current = null;
+      for (const pending of pendingWorkerRequestsRef.current.values()) {
         pending.reject(new Error('Label detection worker encountered an error.'));
       }
+      pendingWorkerRequestsRef.current.clear();
     };
 
     workerRef.current = worker;
@@ -373,76 +450,173 @@ function App() {
     [releaseProcessedImageUrl]
   );
 
+  const drawCroppedOutput = useCallback(
+    (source, sx, sy, sw, sh, runId, seq) => {
+      const canvas = processedCanvasRef.current;
+      if (!canvas) return false;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return false;
+
+      canvas.width = CONFIG.TARGET_WIDTH;
+      canvas.height = CONFIG.TARGET_HEIGHT;
+      ctx.fillStyle = 'white';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.save();
+      const isLandscape = sw > sh;
+      if (isLandscape) {
+        ctx.translate(canvas.width / 2, canvas.height / 2);
+        ctx.rotate((90 * Math.PI) / 180);
+        ctx.drawImage(
+          source,
+          sx,
+          sy,
+          sw,
+          sh,
+          -canvas.height / 2,
+          -canvas.width / 2,
+          canvas.height,
+          canvas.width
+        );
+      } else {
+        ctx.drawImage(source, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+      }
+      ctx.restore();
+      publishCanvasBlob(canvas, seq, () => {
+        if (activeRunIdRef.current !== runId) return;
+        setErrorMessage(null);
+        setStatus('success');
+      });
+      return true;
+    },
+    [publishCanvasBlob]
+  );
+
+  const renderFullResPdfPage = useCallback(async (pageIndex, isStale) => {
+    const cached = fullPageCanvasCacheRef.current.get(pageIndex);
+    if (cached) return cached;
+
+    const pdf = pdfDocRef.current;
+    if (!pdf) {
+      throw new Error('PDF document is no longer available.');
+    }
+
+    const page = await pdf.getPage(pageIndex + 1);
+    try {
+      if (isStale()) return null;
+
+      const baseViewport = page.getViewport({ scale: 1.0 });
+      const renderScale = computeBoundedPdfScale(
+        baseViewport.width,
+        baseViewport.height,
+        PDF_RENDER_SCALE
+      );
+      const viewport = page.getViewport({ scale: renderScale });
+      const fullWidth = Math.max(
+        1,
+        Math.min(MAX_CANVAS_EDGE, Math.floor(viewport.width))
+      );
+      const fullHeight = Math.max(
+        1,
+        Math.min(MAX_CANVAS_EDGE, Math.floor(viewport.height))
+      );
+
+      const fullCanvas = document.createElement('canvas');
+      fullCanvas.width = fullWidth;
+      fullCanvas.height = fullHeight;
+      const context = fullCanvas.getContext('2d');
+      if (!context) {
+        fullCanvas.width = 0;
+        fullCanvas.height = 0;
+        throw new Error('Could not acquire 2D canvas context.');
+      }
+      context.fillStyle = 'white';
+      context.fillRect(0, 0, fullWidth, fullHeight);
+      await page.render({ canvasContext: context, viewport }).promise;
+
+      if (isStale()) {
+        fullCanvas.width = 0;
+        fullCanvas.height = 0;
+        return null;
+      }
+
+      fullPageCanvasCacheRef.current.set(pageIndex, fullCanvas);
+      return fullCanvas;
+    } finally {
+      if (typeof page.cleanup === 'function') {
+        page.cleanup();
+      }
+    }
+  }, []);
+
   const applyCrop = useCallback(
-    (detection, index = 0) => {
+    async (detection, index = 0) => {
       if (!detection) return;
-      const { boundingBox, pageSrc } = detection;
-      const [x, y, w, h] = boundingBox;
+      const { boundingBox, pageIndex = 0, pageWidth, pageHeight, sourceType } =
+        detection;
       const runId = activeRunIdRef.current;
+      const cropReqId = ++cropRequestIdRef.current;
       const seq = ++processedImageSeqRef.current;
+      const isStale = () =>
+        activeRunIdRef.current !== runId ||
+        cropRequestIdRef.current !== cropReqId ||
+        processedImageSeqRef.current !== seq;
+
       setDetectionIndex(index);
-      setOriginalImage(pageSrc);
       setRotationDeg(0);
 
-      const img = new Image();
-      img.onload = () => {
-        if (
-          activeRunIdRef.current !== runId ||
-          processedImageSeqRef.current !== seq
-        ) {
-          return;
-        }
-        const canvas = processedCanvasRef.current;
-        if (!canvas) return;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
-        canvas.width = CONFIG.TARGET_WIDTH;
-        canvas.height = CONFIG.TARGET_HEIGHT;
-        ctx.fillStyle = 'white';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        ctx.save();
-        const isLandscape = w > h;
-        if (isLandscape) {
-          ctx.translate(canvas.width / 2, canvas.height / 2);
-          ctx.rotate((90 * Math.PI) / 180);
-          ctx.drawImage(
-            img,
-            x,
-            y,
-            w,
-            h,
-            -canvas.height / 2,
-            -canvas.width / 2,
-            canvas.height,
-            canvas.width
+      const existingThumb = pageThumbnailsRef.current[pageIndex];
+      if (existingThumb) {
+        setOriginalImage(existingThumb);
+      } else if (thumbnailPromisesRef.current.has(pageIndex)) {
+        thumbnailPromisesRef.current
+          .get(pageIndex)
+          .then((url) => {
+            if (!isStale() && url) {
+              setOriginalImage(url);
+            }
+          })
+          .catch(() => {});
+      }
+
+      try {
+        if (sourceType === 'pdf' && pdfDocRef.current) {
+          const fullCanvas = await renderFullResPdfPage(pageIndex, isStale);
+          if (!fullCanvas || isStale()) return;
+
+          const [sx, sy, sw, sh] = mapBoundingBoxToFullRes(
+            boundingBox,
+            pageWidth || fullCanvas.width,
+            pageHeight || fullCanvas.height,
+            fullCanvas.width,
+            fullCanvas.height
           );
+          drawCroppedOutput(fullCanvas, sx, sy, sw, sh, runId, seq);
+        } else if (sourceImageRef.current) {
+          const img = sourceImageRef.current;
+          const fullWidth = img.naturalWidth || img.width;
+          const fullHeight = img.naturalHeight || img.height;
+          const [sx, sy, sw, sh] = mapBoundingBoxToFullRes(
+            boundingBox,
+            pageWidth || fullWidth,
+            pageHeight || fullHeight,
+            fullWidth,
+            fullHeight
+          );
+          drawCroppedOutput(img, sx, sy, sw, sh, runId, seq);
         } else {
-          ctx.drawImage(img, x, y, w, h, 0, 0, canvas.width, canvas.height);
+          throw new Error('Source image is no longer available.');
         }
-        ctx.restore();
-        publishCanvasBlob(canvas, seq, () => {
-          if (activeRunIdRef.current !== runId) return;
-          setErrorMessage(null);
-          setStatus('success');
-        });
-      };
-      img.onerror = () => {
-        if (
-          activeRunIdRef.current !== runId ||
-          processedImageSeqRef.current !== seq
-        ) {
-          return;
-        }
+      } catch {
+        if (isStale()) return;
         setErrorMessage({
           title: 'Unable to render cropped label',
           detail:
             'The source page image could not be decoded. Please try uploading the file again.'
         });
         setStatus('error');
-      };
-      img.src = pageSrc;
+      }
     },
-    [publishCanvasBlob]
+    [renderFullResPdfPage, drawCroppedOutput]
   );
 
   const finalizeDetections = useCallback(() => {
@@ -459,6 +633,10 @@ function App() {
   }, [applyCrop]);
 
   useEffect(() => {
+    finalizeDetectionsRef.current = finalizeDetections;
+  }, [finalizeDetections]);
+
+  useEffect(() => {
     document.title = 'Crop This Label — 4×6 Thermal Label Cropper';
     spawnWorker();
 
@@ -471,15 +649,13 @@ function App() {
         rejectWorkerInitRef.current(createAbortError());
         rejectWorkerInitRef.current = null;
       }
-      if (pendingWorkerRequestRef.current) {
-        pendingWorkerRequestRef.current.reject(createAbortError());
-        pendingWorkerRequestRef.current = null;
-      }
+      rejectPendingWorkerRequests();
+      releaseDocumentResources();
       workerRef.current?.terminate();
       workerRef.current = null;
       workerReadyPromiseRef.current = null;
     };
-  }, [spawnWorker]);
+  }, [spawnWorker, rejectPendingWorkerRequests, releaseDocumentResources]);
 
   useEffect(() => {
     return () => {
@@ -498,15 +674,15 @@ function App() {
     setRotationDeg(0);
     setScanningProgress({ current: 0, total: 0 });
     setErrorMessage(null);
-    pageImagesRef.current = [];
-    resultsAccumulator.current = [];
-    pagesFinished.current = 0;
+    rejectPendingWorkerRequests();
+    releaseDocumentResources();
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
-  }, [releaseProcessedImageUrl]);
+  }, [releaseProcessedImageUrl, rejectPendingWorkerRequests, releaseDocumentResources]);
 
   const reset = useCallback(() => {
+    activeRunIdRef.current += 1;
     clearWorkingState();
     setSourceFileName('Waiting for file');
     setStatus('ready');
@@ -514,16 +690,15 @@ function App() {
 
   const handleCancelProcessing = useCallback(() => {
     activeRunIdRef.current += 1;
-    if (pendingWorkerRequestRef.current) {
-      pendingWorkerRequestRef.current.reject(createAbortError());
-      pendingWorkerRequestRef.current = null;
-    }
+    rejectPendingWorkerRequests();
     spawnWorker();
-    reset();
-  }, [spawnWorker, reset]);
+    clearWorkingState();
+    setSourceFileName('Waiting for file');
+    setStatus('ready');
+  }, [rejectPendingWorkerRequests, spawnWorker, clearWorkingState]);
 
   const sendImageDataToWorker = useCallback(
-    async (imageData, width, height, pageIndex, runId) => {
+    async (imageData, sourceWidth, sourceHeight, pageIndex, runId, sourceType) => {
       if (activeRunIdRef.current !== runId) {
         throw createAbortError();
       }
@@ -549,14 +724,23 @@ function App() {
       const requestId = ++requestIdCounterRef.current;
 
       return new Promise((resolve, reject) => {
-        pendingWorkerRequestRef.current = { requestId, resolve, reject };
+        pendingWorkerRequestsRef.current.set(requestId, {
+          requestId,
+          runId,
+          pageIndex,
+          sourceType,
+          resolve,
+          reject
+        });
         worker.postMessage(
           {
             type: 'infer',
             requestId,
             imageData: imageData.data,
-            width,
-            height,
+            width: imageData.width,
+            height: imageData.height,
+            sourceWidth,
+            sourceHeight,
             pageIndex
           },
           [imageData.data.buffer]
@@ -566,7 +750,7 @@ function App() {
     [spawnWorker]
   );
 
-  const dispatchToWorker = useCallback(
+  const dispatchImageToWorker = useCallback(
     (imageSrc, pageIndex, runId) =>
       new Promise((resolve, reject) => {
         if (activeRunIdRef.current !== runId) {
@@ -583,44 +767,28 @@ function App() {
 
           const srcWidth = img.naturalWidth || img.width;
           const srcHeight = img.naturalHeight || img.height;
-          const bounded = computeBoundedDimensions(srcWidth, srcHeight);
-          if (!bounded.width || !bounded.height) {
+          if (!srcWidth || !srcHeight) {
             reject(new Error('Image has invalid dimensions.'));
             return;
           }
 
-          const canvas = document.createElement('canvas');
+          sourceImageRef.current = img;
+
           let imageData;
           try {
-            canvas.width = bounded.width;
-            canvas.height = bounded.height;
-            const ctx = canvas.getContext('2d');
-            if (!ctx) {
-              throw new Error('Could not acquire 2D canvas context.');
-            }
-            ctx.drawImage(img, 0, 0, bounded.width, bounded.height);
-            imageData = ctx.getImageData(0, 0, bounded.width, bounded.height);
-            if (bounded.scale < 1) {
-              const effectivePageSrc = canvas.toDataURL('image/png');
-              pageImagesRef.current[pageIndex] = effectivePageSrc;
-              if (pageIndex === 0) {
-                setOriginalImage(effectivePageSrc);
-              }
-            }
+            imageData = extractDetectionImageData(img, DETECTION_SIZE);
           } catch (err) {
             reject(err);
             return;
-          } finally {
-            canvas.width = 0;
-            canvas.height = 0;
           }
 
           sendImageDataToWorker(
             imageData,
-            bounded.width,
-            bounded.height,
+            srcWidth,
+            srcHeight,
             pageIndex,
-            runId
+            runId,
+            'image'
           )
             .then(resolve)
             .catch(reject);
@@ -633,25 +801,6 @@ function App() {
     [sendImageDataToWorker]
   );
 
-  const recordPageResult = useCallback((payload, totalPages, pageIndex) => {
-    const candidates = payload?.candidates || [];
-    const pageCandidates = candidates.map((c) => ({
-      ...c,
-      pageNum: pageIndex + 1,
-      pageTotal: totalPages,
-      pageSrc: pageImagesRef.current[pageIndex]
-    }));
-    resultsAccumulator.current = [
-      ...resultsAccumulator.current,
-      ...pageCandidates
-    ];
-    pagesFinished.current += 1;
-    setScanningProgress({
-      current: pagesFinished.current,
-      total: totalPages
-    });
-  }, []);
-
   const processPdf = useCallback(
     async (file, runId) => {
       const arrayBuffer = await file.arrayBuffer();
@@ -661,98 +810,117 @@ function App() {
         data: arrayBuffer,
         isEvalSupported: false
       }).promise;
-      try {
-        if (activeRunIdRef.current !== runId) throw createAbortError();
 
-        const totalPages = Math.min(pdf.numPages || 0, MAX_PDF_PAGES);
-        if (totalPages === 0) {
-          throw new Error('The uploaded PDF contains no pages.');
-        }
-
-        setScanningProgress({ current: 0, total: totalPages });
-        pageImagesRef.current = new Array(totalPages);
-
-        for (let i = 1; i <= totalPages; i++) {
-          if (activeRunIdRef.current !== runId) throw createAbortError();
-
-          const pageIndex = i - 1;
-          const page = await pdf.getPage(i);
-          if (activeRunIdRef.current !== runId) throw createAbortError();
-
-          const baseViewport = page.getViewport({ scale: 1.0 });
-          const renderScale = computeBoundedPdfScale(
-            baseViewport.width,
-            baseViewport.height,
-            PDF_RENDER_SCALE
-          );
-          const viewport = page.getViewport({ scale: renderScale });
-          const canvasWidth = Math.max(1, Math.min(MAX_CANVAS_EDGE, Math.floor(viewport.width)));
-          const canvasHeight = Math.max(1, Math.min(MAX_CANVAS_EDGE, Math.floor(viewport.height)));
-
-          const canvas = document.createElement('canvas');
-          let imageData;
-          let pageSrc;
-          try {
-            canvas.width = canvasWidth;
-            canvas.height = canvasHeight;
-            const context = canvas.getContext('2d');
-            if (!context) {
-              throw new Error('Could not acquire 2D canvas context.');
-            }
-            context.fillStyle = 'white';
-            context.fillRect(0, 0, canvas.width, canvas.height);
-            await page.render({ canvasContext: context, viewport }).promise;
-            if (activeRunIdRef.current !== runId) throw createAbortError();
-
-            pageSrc = canvas.toDataURL('image/png');
-            imageData = context.getImageData(0, 0, canvas.width, canvas.height);
-          } finally {
-            canvas.width = 0;
-            canvas.height = 0;
-            if (typeof page.cleanup === 'function') {
-              page.cleanup();
-            }
-          }
-
-          pageImagesRef.current[pageIndex] = pageSrc;
-          if (pageIndex === 0) {
-            setOriginalImage(pageSrc);
-          }
-
-          try {
-            const payload = await sendImageDataToWorker(
-              imageData,
-              canvasWidth,
-              canvasHeight,
-              pageIndex,
-              runId
-            );
-            if (activeRunIdRef.current !== runId) throw createAbortError();
-            recordPageResult(payload, totalPages, pageIndex);
-          } catch (err) {
-            if (err?.name === 'AbortError' || activeRunIdRef.current !== runId) {
-              throw createAbortError();
-            }
-            if (err?.isInitError) {
-              throw err;
-            }
-            pagesFinished.current += 1;
-            setScanningProgress({
-              current: pagesFinished.current,
-              total: totalPages
-            });
-          }
-        }
-
-        if (activeRunIdRef.current !== runId) throw createAbortError();
-        finalizeDetections();
-      } finally {
+      if (activeRunIdRef.current !== runId) {
         if (pdf && typeof pdf.destroy === 'function') {
-          await pdf.destroy();
+          Promise.resolve(pdf.destroy()).catch(() => {});
         }
+        throw createAbortError();
       }
+
+      pdfDocRef.current = pdf;
+
+      const totalPages = Math.min(pdf.numPages || 0, MAX_PDF_PAGES);
+      if (totalPages === 0) {
+        throw new Error('The uploaded PDF contains no pages.');
+      }
+
+      totalPagesRef.current = totalPages;
+      setScanningProgress({ current: 0, total: totalPages });
+      pageThumbnailsRef.current = new Array(totalPages);
+
+      const pagePromises = [];
+
+      for (let i = 1; i <= totalPages; i++) {
+        if (activeRunIdRef.current !== runId) throw createAbortError();
+
+        const pageIndex = i - 1;
+        const page = await pdf.getPage(i);
+        if (activeRunIdRef.current !== runId) {
+          if (typeof page.cleanup === 'function') page.cleanup();
+          throw createAbortError();
+        }
+
+        const baseViewport = page.getViewport({ scale: 1.0 });
+        const detectionScale = computeDetectionScale(
+          baseViewport.width,
+          baseViewport.height,
+          DETECTION_SIZE
+        );
+        const viewport = page.getViewport({ scale: detectionScale });
+        const detWidth = Math.max(1, Math.floor(viewport.width));
+        const detHeight = Math.max(1, Math.floor(viewport.height));
+
+        const renderCanvas = document.createElement('canvas');
+        let imageData;
+        try {
+          renderCanvas.width = detWidth;
+          renderCanvas.height = detHeight;
+          const context = renderCanvas.getContext('2d');
+          if (!context) {
+            throw new Error('Could not acquire 2D canvas context.');
+          }
+          context.fillStyle = 'white';
+          context.fillRect(0, 0, detWidth, detHeight);
+          await page.render({ canvasContext: context, viewport }).promise;
+          if (activeRunIdRef.current !== runId) throw createAbortError();
+
+          imageData = extractDetectionImageData(renderCanvas, DETECTION_SIZE);
+        } catch (err) {
+          renderCanvas.width = 0;
+          renderCanvas.height = 0;
+          if (typeof page.cleanup === 'function') {
+            page.cleanup();
+          }
+          throw err;
+        }
+
+        if (typeof page.cleanup === 'function') {
+          page.cleanup();
+        }
+
+        const workerPromise = sendImageDataToWorker(
+          imageData,
+          detWidth,
+          detHeight,
+          pageIndex,
+          runId,
+          'pdf'
+        ).catch((err) => {
+          if (err?.name === 'AbortError' || activeRunIdRef.current !== runId) {
+            throw createAbortError();
+          }
+          if (err?.isInitError) {
+            throw err;
+          }
+          return null;
+        });
+        pagePromises.push(workerPromise);
+
+        const thumbPromise = canvasToObjectUrl(renderCanvas)
+          .then((url) => {
+            if (activeRunIdRef.current !== runId) {
+              URL.revokeObjectURL(url);
+              return null;
+            }
+            objectUrlsRef.current.push(url);
+            pageThumbnailsRef.current[pageIndex] = url;
+            if (pageIndex === 0) {
+              setOriginalImage(url);
+            }
+            return url;
+          })
+          .catch(() => null)
+          .finally(() => {
+            renderCanvas.width = 0;
+            renderCanvas.height = 0;
+          });
+        thumbnailPromisesRef.current.set(pageIndex, thumbPromise);
+      }
+
+      await Promise.all(pagePromises);
     },
-    [sendImageDataToWorker, recordPageResult, finalizeDetections]
+    [sendImageDataToWorker]
   );
 
   const processFile = useCallback(
@@ -780,28 +948,20 @@ function App() {
         if (validation.isPdf) {
           await processPdf(uploadedFile, runId);
         } else {
-          const imageSrc = await new Promise((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(reader.result);
-            reader.onerror = () =>
-              reject(new Error('Unable to read the uploaded file.'));
-            reader.readAsDataURL(uploadedFile);
-          });
-          if (activeRunIdRef.current !== runId) return;
-
-          pageImagesRef.current = [imageSrc];
-          setOriginalImage(imageSrc);
+          const imageUrl = URL.createObjectURL(uploadedFile);
+          objectUrlsRef.current.push(imageUrl);
+          totalPagesRef.current = 1;
+          pageThumbnailsRef.current = [imageUrl];
+          setOriginalImage(imageUrl);
           setScanningProgress({ current: 0, total: 1 });
 
-          const payload = await dispatchToWorker(imageSrc, 0, runId);
-          if (activeRunIdRef.current !== runId) return;
-          recordPageResult(payload, 1, 0);
-          finalizeDetections();
+          await dispatchImageToWorker(imageUrl, 0, runId);
         }
       } catch (err) {
         if (err?.name === 'AbortError' || activeRunIdRef.current !== runId) {
           return;
         }
+        activeRunIdRef.current += 1;
         clearWorkingState();
         setSourceFileName(uploadedFile.name || 'Pasted Image');
         setErrorMessage({
@@ -813,14 +973,7 @@ function App() {
         setStatus('error');
       }
     },
-    [
-      status,
-      clearWorkingState,
-      processPdf,
-      dispatchToWorker,
-      recordPageResult,
-      finalizeDetections
-    ]
+    [status, clearWorkingState, processPdf, dispatchImageToWorker]
   );
   useEffect(() => {
     const handlePaste = (e) => {
