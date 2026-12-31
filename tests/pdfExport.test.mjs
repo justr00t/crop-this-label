@@ -1,0 +1,209 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { PDFDocument } from 'pdf-lib';
+
+import {
+  LABEL_PDF_WIDTH_PT,
+  LABEL_PDF_HEIGHT_PT,
+  clearCanvas,
+  canvasToPngBytes,
+  create4x6PdfFromSources,
+  triggerPdfDownload
+} from '../src/utils/pdfExport.js';
+import {
+  buildLabelPdfFilename,
+  buildBatchPdfFilename
+} from '../src/utils/batchWorkflow.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '..');
+
+// Minimal valid 1x1 white PNG (67 bytes) for fast, deterministic lossless PNG embedding tests.
+const SAMPLE_PNG_BYTES = Uint8Array.from(
+  Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC',
+    'base64'
+  )
+);
+
+function createMockCanvas(pngBytes = SAMPLE_PNG_BYTES, width = 1200, height = 1800) {
+  return {
+    width,
+    height,
+    toBlob(callback, mimeType) {
+      assert.equal(mimeType, 'image/png');
+      callback(new Blob([pngBytes], { type: 'image/png' }));
+    }
+  };
+}
+
+test('PDF page constants match 4x6 in at 72 pt/in (288 x 432 pt)', () => {
+  assert.equal(LABEL_PDF_WIDTH_PT, 288);
+  assert.equal(LABEL_PDF_HEIGHT_PT, 432);
+});
+
+test('single-label PDF export produces a 1-page PDF with MediaBox and CropBox [0, 0, 288, 432]', async () => {
+  const mockCanvas = createMockCanvas();
+  const pdfBytes = await create4x6PdfFromSources([mockCanvas]);
+
+  assert.ok(pdfBytes instanceof Uint8Array);
+  assert.ok(pdfBytes.byteLength > 100);
+
+  const parsed = await PDFDocument.load(pdfBytes);
+  assert.equal(parsed.getPageCount(), 1);
+
+  const page = parsed.getPage(0);
+  assert.deepEqual(page.getMediaBox(), { x: 0, y: 0, width: 288, height: 432 });
+  assert.deepEqual(page.getCropBox(), { x: 0, y: 0, width: 288, height: 432 });
+  assert.deepEqual(page.getSize(), { width: 288, height: 432 });
+
+  // Non-temporary canvas (clearAfterEmbed not set) should remain intact
+  assert.equal(mockCanvas.width, 1200);
+  assert.equal(mockCanvas.height, 1800);
+});
+
+test('multi-page PDF export creates one 288x432 pt page per label and clears each temporary canvas sequentially', async () => {
+  const lifecycleEvents = [];
+  const tempCanvases = [];
+
+  const producers = [1, 2, 3].map((idx) => async () => {
+    // Verify previous temporary canvas was already cleared before creating the next one
+    for (const prev of tempCanvases) {
+      assert.equal(prev.width, 0, 'Previous temp canvas width must be cleared to 0');
+      assert.equal(prev.height, 0, 'Previous temp canvas height must be cleared to 0');
+    }
+
+    const canvas = createMockCanvas(SAMPLE_PNG_BYTES, 1200, 1800);
+    tempCanvases.push(canvas);
+    lifecycleEvents.push(`render-${idx}`);
+    return { canvas, clearAfterEmbed: true };
+  });
+
+  const pdfBytes = await create4x6PdfFromSources(producers);
+  const parsed = await PDFDocument.load(pdfBytes);
+
+  assert.equal(parsed.getPageCount(), 3);
+  assert.deepEqual(lifecycleEvents, ['render-1', 'render-2', 'render-3']);
+
+  for (let i = 0; i < 3; i++) {
+    const page = parsed.getPage(i);
+    assert.deepEqual(page.getMediaBox(), { x: 0, y: 0, width: 288, height: 432 });
+    assert.deepEqual(page.getCropBox(), { x: 0, y: 0, width: 288, height: 432 });
+    assert.equal(tempCanvases[i].width, 0);
+    assert.equal(tempCanvases[i].height, 0);
+  }
+});
+
+test('create4x6PdfFromSources clears temporary canvas even when encoding fails', async () => {
+  const brokenCanvas = {
+    width: 1200,
+    height: 1800,
+    toBlob(callback) {
+      callback(null);
+    }
+  };
+
+  await assert.rejects(
+    () =>
+      create4x6PdfFromSources([
+        async () => ({ canvas: brokenCanvas, clearAfterEmbed: true })
+      ]),
+    /Failed to encode canvas to PNG/
+  );
+
+  assert.equal(brokenCanvas.width, 0);
+  assert.equal(brokenCanvas.height, 0);
+});
+
+test('canvasToPngBytes supports OffscreenCanvas.convertToBlob and clearCanvas resets dimensions', async () => {
+  const offscreen = {
+    width: 1200,
+    height: 1800,
+    async convertToBlob({ type }) {
+      assert.equal(type, 'image/png');
+      return new Blob([SAMPLE_PNG_BYTES], { type: 'image/png' });
+    }
+  };
+
+  const bytes = await canvasToPngBytes(offscreen);
+  assert.deepEqual(bytes, SAMPLE_PNG_BYTES);
+
+  clearCanvas(offscreen);
+  assert.equal(offscreen.width, 0);
+  assert.equal(offscreen.height, 0);
+});
+
+test('triggerPdfDownload downloads via temporary blob URL and revokes it', () => {
+  const createdBlobs = [];
+  const revokedUrls = [];
+  const clickedLinks = [];
+  let scheduledCallback = null;
+
+  const url = triggerPdfDownload(new Uint8Array([37, 80, 68, 70]), 'label_4x6.pdf', {
+    createObjectURL(blob) {
+      createdBlobs.push(blob);
+      return 'blob:https://cropthislabel.com/test-pdf-url';
+    },
+    revokeObjectURL(targetUrl) {
+      revokedUrls.push(targetUrl);
+    },
+    createLink() {
+      const link = {
+        href: '',
+        download: '',
+        click() {
+          clickedLinks.push({ href: this.href, download: this.download });
+        }
+      };
+      return link;
+    },
+    scheduleRevoke(fn) {
+      scheduledCallback = fn;
+    }
+  });
+
+  assert.equal(url, 'blob:https://cropthislabel.com/test-pdf-url');
+  assert.equal(createdBlobs.length, 1);
+  assert.equal(createdBlobs[0].type, 'application/pdf');
+  assert.deepEqual(clickedLinks, [
+    {
+      href: 'blob:https://cropthislabel.com/test-pdf-url',
+      download: 'label_4x6.pdf'
+    }
+  ]);
+
+  assert.equal(typeof scheduledCallback, 'function');
+  assert.equal(revokedUrls.length, 0);
+  scheduledCallback();
+  assert.deepEqual(revokedUrls, ['blob:https://cropthislabel.com/test-pdf-url']);
+});
+
+test('PDF filename builders sanitize names for single and multi-label exports', () => {
+  assert.equal(
+    buildLabelPdfFilename('orders-batch.pdf', 3, 2),
+    'orders-batch_p3_label2.pdf'
+  );
+  assert.equal(
+    buildLabelPdfFilename('Waiting for file', 1, 1),
+    'label_p1_label1.pdf'
+  );
+  assert.equal(
+    buildBatchPdfFilename('USPS Batch (Oct 2026) #4!.PDF', 5),
+    'USPS-Batch-Oct-2026-4_5_labels_4x6.pdf'
+  );
+});
+
+test('App.jsx exposes PDF export actions, preserves PNG/Print actions, and avoids object/embed tags', () => {
+  const appSource = fs.readFileSync(path.join(repoRoot, 'src/App.jsx'), 'utf8');
+
+  assert.match(appSource, /Download 4×6 PDF/);
+  assert.match(appSource, /Download All \(PDF\)/);
+  assert.match(appSource, /Download 4×6 PNG/);
+  assert.match(appSource, /Print 4×6 Label/);
+  assert.match(appSource, /Generating PDF…/);
+  assert.match(appSource, /sortDetections\(allDetections,\s*'page'\)/);
+  assert.doesNotMatch(appSource, /<object\b|<embed\b/i);
+});
