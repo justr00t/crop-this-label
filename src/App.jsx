@@ -1145,9 +1145,18 @@ function App() {
               type="button"
               className="kraft-btn"
               onClick={toggleTheme}
-              aria-label="Toggle Light or Dark Theme"
+              aria-pressed={theme === 'dark'}
+              aria-label={
+                theme === 'dark'
+                  ? 'Light Ink, switch to light theme'
+                  : 'Dark Ink, switch to dark theme'
+              }
             >
-              {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
+              {theme === 'dark' ? (
+                <Sun size={14} aria-hidden="true" />
+              ) : (
+                <Moon size={14} aria-hidden="true" />
+              )}
               <span>{theme === 'dark' ? 'Light Ink' : 'Dark Ink'}</span>
             </button>
             <a
@@ -1155,9 +1164,8 @@ function App() {
               target="_blank"
               rel="noopener noreferrer"
               className="kraft-btn"
-              aria-label="Buy the developer a coffee"
             >
-              <Coffee size={14} />
+              <Coffee size={14} aria-hidden="true" />
               <span>Buy Me a Coffee</span>
             </a>
           </div>
