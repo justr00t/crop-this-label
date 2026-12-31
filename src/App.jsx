@@ -478,10 +478,30 @@ function App() {
     const bg = readToken('background') || 'white';
     const ink = readToken('neutral-12') || 'black';
     const shadow = readToken('shadow-ui') || 'none';
-    pw.document.write(
-      `<html><head><title>Crop This Label · 4×6 Thermal Print Stage</title><style>@media print{@page{size:4in 6in;margin:0}body{margin:0;padding:0;background:transparent}img{width:100%;height:100%;object-fit:contain;display:block;border:0;box-shadow:none}}@media screen{body{margin:0;padding:24px;background:${bg};color:${ink};display:flex;justify-content:center;align-items:center;min-height:100vh;box-sizing:border-box}img{max-height:88vh;width:auto;border:2px solid ${ink};box-shadow:${shadow};display:block}}</style></head><body><img src="${processedImage}" alt="4x6 Thermal Label" onload="setTimeout(()=>{window.print();window.close();},400)" /></body></html>`
+
+    const doc = pw.document;
+    doc.title = 'Crop This Label · 4×6 Thermal Print Stage';
+
+    const styleEl = doc.createElement('style');
+    styleEl.textContent =
+      `@media print{@page{size:4in 6in;margin:0}body{margin:0;padding:0;background:transparent}img{width:100%;height:100%;object-fit:contain;display:block;border:0;box-shadow:none}}` +
+      `@media screen{body{margin:0;padding:24px;background:${bg};color:${ink};display:flex;justify-content:center;align-items:center;min-height:100vh;box-sizing:border-box}img{max-height:88vh;width:auto;border:2px solid ${ink};box-shadow:${shadow};display:block}}`;
+    doc.head.appendChild(styleEl);
+
+    const img = doc.createElement('img');
+    img.alt = '4x6 Thermal Label';
+    img.addEventListener(
+      'load',
+      () => {
+        pw.setTimeout(() => {
+          pw.print();
+          pw.close();
+        }, 400);
+      },
+      { once: true }
     );
-    pw.document.close();
+    img.src = processedImage;
+    doc.body.appendChild(img);
   };
 
   const activeCand = allDetections[detectionIndex] || null;
