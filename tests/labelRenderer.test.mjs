@@ -8,6 +8,10 @@ import {
   LABEL_TARGET_WIDTH,
   LABEL_TARGET_HEIGHT,
   FIT_MODES,
+  THERMAL_PRESETS,
+  MARGIN_OPTIONS_MM,
+  marginMmToPixels,
+  applyThermalEnhancement,
   normalizeRotationDeg,
   computeLabelDrawLayout,
   renderCroppedLabelToCanvas
@@ -155,4 +159,63 @@ test('App.jsx and CSS implement FIT LOCKED header, Fit Ratio / Fill 4x6 toggle, 
     /div\.label-sheet-frame\s*\{[^}]*align-items:\s*center;[^}]*justify-content:\s*center;/,
     'src/index.css must center content inside div.label-sheet-frame'
   );
+});
+
+test('marginMmToPixels converts 0, 2, and 4 mm at 300 DPI and computeLabelDrawLayout reserves quiet-zone margins', () => {
+  assert.deepEqual(MARGIN_OPTIONS_MM, [0, 2, 4]);
+  assert.equal(marginMmToPixels(0), 0);
+  assert.equal(marginMmToPixels(2), 24);
+  assert.equal(marginMmToPixels(4), 47);
+
+  const fitWith2mm = computeLabelDrawLayout({
+    sw: 1200,
+    sh: 1800,
+    fitMode: FIT_MODES.FIT,
+    marginMm: 2
+  });
+  assert.equal(fitWith2mm.canvasWidth, 1200);
+  assert.equal(fitWith2mm.canvasHeight, 1800);
+  assert.equal(fitWith2mm.marginPx, 24);
+  assert.equal(fitWith2mm.printableWidth, 1152);
+  assert.equal(fitWith2mm.printableHeight, 1752);
+  assert.ok(fitWith2mm.drawW <= 1152 && fitWith2mm.drawH <= 1752);
+  assert.ok(Math.abs(fitWith2mm.drawW / fitWith2mm.drawH - 1200 / 1800) < 1e-6);
+
+  const fillWith4mm = computeLabelDrawLayout({
+    sw: 1000,
+    sh: 1000,
+    fitMode: FIT_MODES.FILL,
+    marginMm: 4
+  });
+  assert.equal(fillWith4mm.marginPx, 47);
+  assert.equal(fillWith4mm.drawW, 1200 - 94);
+  assert.equal(fillWith4mm.drawH, 1800 - 94);
+});
+
+test('applyThermalEnhancement preserves Original, boosts Crisp Barcode contrast, and binarizes B&W Threshold', () => {
+  const sample = () => ({
+    data: new Uint8ClampedArray([
+      40, 45, 50, 255,   // dark ink
+      140, 140, 140, 255, // mid-gray
+      225, 220, 215, 255  // faint paper background
+    ])
+  });
+
+  const orig = sample();
+  applyThermalEnhancement(orig, THERMAL_PRESETS.ORIGINAL);
+  assert.deepEqual(Array.from(orig.data.slice(0, 4)), [40, 45, 50, 255]);
+
+  const crisp = sample();
+  applyThermalEnhancement(crisp, THERMAL_PRESETS.CRISP);
+  // Dark ink crushed to pure black, paper background cleaned to pure white, mid-gray stays grayscale
+  assert.deepEqual(Array.from(crisp.data.slice(0, 4)), [0, 0, 0, 255]);
+  assert.equal(crisp.data[4], crisp.data[5]);
+  assert.equal(crisp.data[5], crisp.data[6]);
+  assert.deepEqual(Array.from(crisp.data.slice(8, 12)), [255, 255, 255, 255]);
+
+  const bw = sample();
+  applyThermalEnhancement(bw, THERMAL_PRESETS.THRESHOLD);
+  assert.deepEqual(Array.from(bw.data.slice(0, 4)), [0, 0, 0, 255]);
+  assert.deepEqual(Array.from(bw.data.slice(4, 8)), [0, 0, 0, 255]);
+  assert.deepEqual(Array.from(bw.data.slice(8, 12)), [255, 255, 255, 255]);
 });
