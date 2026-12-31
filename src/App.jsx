@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Upload,
+  Crop,
   RotateCw,
   RotateCcw,
   RefreshCw,
@@ -18,6 +19,7 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import modelUrl from './assets/label-model.onnx';
 import { BrandLogo } from './components/BrandLogo';
 import { FileDropzone } from './components/FileDropzone';
+import { ManualCropModal } from './components/ManualCropModal';
 import { GlobalDropOverlay } from './components/GlobalDropOverlay';
 import { IntakeNotice } from './components/IntakeNotice';
 import { WorkbenchSection } from './components/WorkbenchSection';
@@ -208,6 +210,8 @@ function App() {
   const [fitMode, setFitMode] = useState(FIT_MODES.FIT);
   const [scanningProgress, setScanningProgress] = useState({ current: 0, total: 0 });
   const [errorMessage, setErrorMessage] = useState(null);
+  const [sourcePageCount, setSourcePageCount] = useState(0);
+  const [cropModalOpen, setCropModalOpen] = useState(false);
 
   const {
     announcement,
@@ -246,10 +250,13 @@ function App() {
   const isMountedRef = useRef(true);
   const pdfDocRef = useRef(null);
   const fullPageCanvasCacheRef = useRef(new Map());
+  const modalPageUrlsRef = useRef(new Map());
   const pageThumbnailsRef = useRef([]);
   const thumbnailPromisesRef = useRef(new Map());
   const objectUrlsRef = useRef([]);
   const sourceImageRef = useRef(null);
+  const sourceTypeRef = useRef(null);
+  const cropModalTriggerRef = useRef(null);
   const activeCropRef = useRef(null);
   const rotationDegRef = useRef(0);
   const fitModeRef = useRef(FIT_MODES.FIT);
@@ -315,12 +322,18 @@ function App() {
     }
     fullPageCanvasCacheRef.current.clear();
 
+    for (const url of modalPageUrlsRef.current.values()) {
+      URL.revokeObjectURL(url);
+    }
+    modalPageUrlsRef.current.clear();
+
     for (const url of objectUrlsRef.current) {
       URL.revokeObjectURL(url);
     }
     objectUrlsRef.current = [];
 
     sourceImageRef.current = null;
+    sourceTypeRef.current = null;
     activeCropRef.current = null;
     pageThumbnailsRef.current = [];
     thumbnailPromisesRef.current.clear();
@@ -744,7 +757,8 @@ function App() {
       rotationDegRef.current = 0;
       setRotationDeg(0);
 
-      const existingThumb = pageThumbnailsRef.current[pageIndex];
+      const existingThumb =
+        pageThumbnailsRef.current[pageIndex] || detection.pageSrc;
       if (existingThumb) {
         setOriginalImage(existingThumb);
       } else if (thumbnailPromisesRef.current.has(pageIndex)) {
@@ -922,6 +936,8 @@ function App() {
     setFitMode(FIT_MODES.FIT);
     setScanningProgress({ current: 0, total: 0 });
     setErrorMessage(null);
+    setSourcePageCount(0);
+    setCropModalOpen(false);
     rejectPendingWorkerRequests();
     releaseDocumentResources();
     if (fileInputRef.current) {
@@ -1096,6 +1112,8 @@ function App() {
       }
 
       totalPagesRef.current = totalPages;
+      sourceTypeRef.current = 'pdf';
+      setSourcePageCount(totalPages);
       setScanningProgress({ current: 0, total: totalPages });
       if (totalPages > 1) {
         announce(`Scanning ${totalPages} pages. Page 1 of ${totalPages}.`);
@@ -1247,6 +1265,8 @@ function App() {
           const imageUrl = URL.createObjectURL(uploadedFile);
           objectUrlsRef.current.push(imageUrl);
           totalPagesRef.current = 1;
+          sourceTypeRef.current = 'image';
+          setSourcePageCount(1);
           pageThumbnailsRef.current = [imageUrl];
           setOriginalImage(imageUrl);
           setScanningProgress({ current: 0, total: 1 });
@@ -1567,6 +1587,139 @@ function App() {
       : 0;
   const activeCand = allDetections[activeDetectionIndex] || null;
 
+  const loadModalPage = useCallback(
+    async (pageIndex) => {
+      const runId = activeRunIdRef.current;
+      const isStale = () => activeRunIdRef.current !== runId;
+
+      if (sourceTypeRef.current === 'pdf' && pdfDocRef.current) {
+        const fullCanvas = await renderFullResPdfPage(pageIndex, isStale);
+        if (!fullCanvas || isStale()) return null;
+
+        let src = modalPageUrlsRef.current.get(pageIndex);
+        if (!src) {
+          src = await canvasToObjectUrl(fullCanvas, 'image/jpeg', 0.92);
+          if (isStale()) {
+            URL.revokeObjectURL(src);
+            return null;
+          }
+          modalPageUrlsRef.current.set(pageIndex, src);
+        }
+        return {
+          src,
+          width: fullCanvas.width,
+          height: fullCanvas.height
+        };
+      }
+
+      if (sourceImageRef.current) {
+        const img = sourceImageRef.current;
+        const src = pageThumbnailsRef.current[0] || img.src;
+        return {
+          src,
+          width: img.naturalWidth || img.width,
+          height: img.naturalHeight || img.height
+        };
+      }
+
+      return null;
+    },
+    [renderFullResPdfPage]
+  );
+
+  const openManualCropModal = useCallback((triggerEl = null) => {
+    cropModalTriggerRef.current = triggerEl || document.activeElement;
+    setCropModalOpen(true);
+  }, []);
+
+  const closeManualCropModal = useCallback(() => {
+    setCropModalOpen(false);
+    const trigger = cropModalTriggerRef.current;
+    cropModalTriggerRef.current = null;
+    requestAnimationFrame(() => {
+      if (trigger && typeof trigger.focus === 'function' && trigger.isConnected) {
+        trigger.focus();
+      }
+    });
+  }, []);
+
+  const handleApplyManualCrop = useCallback(
+    ({
+      boundingBox,
+      pageSrc,
+      pageIndex,
+      pageNum,
+      pageTotal,
+      pageWidth,
+      pageHeight
+    }) => {
+      const wasError = statusRef.current === 'error';
+      const currentSourceType =
+        sourceTypeRef.current || (pdfDocRef.current ? 'pdf' : 'image');
+
+      setCropModalOpen(false);
+
+      if (wasError || allDetections.length === 0) {
+        const manualDetection = {
+          boundingBox,
+          confidence: 1,
+          pageSrc,
+          pageIndex,
+          pageNum,
+          pageTotal: pageTotal || totalPagesRef.current || 1,
+          pageWidth,
+          pageHeight,
+          sourceType: currentSourceType,
+          isManual: true,
+          label: 'Manual Crop'
+        };
+        resultsAccumulator.current = [manualDetection];
+        setAllDetections([manualDetection]);
+        applyCrop(manualDetection, 0);
+        announce('Manual crop applied. Ready to print or download.');
+        cropModalTriggerRef.current = null;
+        requestAnimationFrame(() => {
+          successHeadingRef.current?.focus();
+        });
+      } else {
+        const idx =
+          detectionIndex >= 0 && detectionIndex < allDetections.length
+            ? detectionIndex
+            : 0;
+        const existing = allDetections[idx];
+        const updated = {
+          ...existing,
+          boundingBox,
+          pageSrc,
+          pageIndex,
+          pageNum,
+          pageTotal: pageTotal || existing.pageTotal || totalPagesRef.current || 1,
+          pageWidth,
+          pageHeight,
+          sourceType: existing.sourceType || currentSourceType,
+          isManual: true
+        };
+        const nextDetections = allDetections.map((item, i) =>
+          i === idx ? updated : item
+        );
+        resultsAccumulator.current = nextDetections;
+        setAllDetections(nextDetections);
+        applyCrop(updated, idx);
+        announce(
+          `Crop updated for Label #${idx + 1}, page ${pageNum} of ${updated.pageTotal}. Ready to print or download.`
+        );
+        const trigger = cropModalTriggerRef.current;
+        cropModalTriggerRef.current = null;
+        requestAnimationFrame(() => {
+          if (trigger && typeof trigger.focus === 'function' && trigger.isConnected) {
+            trigger.focus();
+          }
+        });
+      }
+    },
+    [allDetections, detectionIndex, applyCrop, announce, successHeadingRef]
+  );
+
   useEffect(() => {
     candidateOptionRefs.current.length = allDetections.length;
   }, [allDetections.length]);
@@ -1782,7 +1935,13 @@ function App() {
             {status === 'success' && (
               <>
                 <div className="source-sheet-preview">
-                  <div className="sheet-thumb">
+                  <button
+                    type="button"
+                    className="sheet-thumb sheet-thumb-btn"
+                    onClick={(e) => openManualCropModal(e.currentTarget)}
+                    aria-label="Adjust crop on source document"
+                    title="Click to adjust crop"
+                  >
                     {originalImage && (
                       <img
                         src={originalImage}
@@ -1811,7 +1970,7 @@ function App() {
                         Label #{activeDetectionIndex + 1}
                       </span>
                     )}
-                  </div>
+                  </button>
                   <div className="source-summary">
                     <h3 ref={successHeadingRef} tabIndex={-1}>
                       {allDetections.length}{' '}
@@ -1824,6 +1983,14 @@ function App() {
                       Cropped, auto-oriented, and sized for a 4×6 thermal printer.
                     </p>
                     <div className="source-actions-row">
+                      <button
+                        type="button"
+                        className="kraft-btn"
+                        onClick={(e) => openManualCropModal(e.currentTarget)}
+                      >
+                        <Crop size={14} aria-hidden="true" />
+                        <span>Adjust Crop</span>
+                      </button>
                       <button
                         type="button"
                         className="kraft-btn"
@@ -1880,9 +2047,11 @@ function App() {
                           </span>
                         </div>
                         <span className="cand-score-pill">
-                          {idx === 0
-                            ? `Best Match · ${Math.round(cand.confidence * 100)}%`
-                            : `${Math.round(cand.confidence * 100)}% Match`}
+                          {cand.isManual
+                            ? 'Manual Crop'
+                            : idx === 0
+                              ? `Best Match · ${Math.round(cand.confidence * 100)}%`
+                              : `${Math.round(cand.confidence * 100)}% Match`}
                         </span>
                       </button>
                     ))}
@@ -1898,6 +2067,16 @@ function App() {
                 </h3>
                 <p>{errorMessage?.detail || DEFAULT_ERROR_MESSAGE.detail}</p>
                 <div className="source-actions-row">
+                  {sourcePageCount > 0 && (
+                    <button
+                      type="button"
+                      className="kraft-btn-primary"
+                      onClick={(e) => openManualCropModal(e.currentTarget)}
+                    >
+                      <Crop size={15} aria-hidden="true" />
+                      <span>Crop Manually</span>
+                    </button>
+                  )}
                   {errorMessage?.canReloadModel && (
                     <button
                       type="button"
@@ -2060,6 +2239,19 @@ function App() {
         </WorkbenchSection>
       </main>
         <GlobalDropOverlay isOpen={isDragging} status={status} />
+
+        {cropModalOpen && (
+          <ManualCropModal
+            pageTotal={Math.max(1, sourcePageCount)}
+            initialPageIndex={
+              status === 'success' && activeCand ? activeCand.pageIndex ?? 0 : 0
+            }
+            initialDetection={status === 'success' ? activeCand : null}
+            loadPage={loadModalPage}
+            onCancel={closeManualCropModal}
+            onApply={handleApplyManualCrop}
+          />
+        )}
       </div>
 
       {status === 'success' && processedImage && (
