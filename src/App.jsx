@@ -12,7 +12,9 @@ import {
   ShieldCheck,
   Sun,
   Moon,
-  X
+  X,
+  ExternalLink,
+  SlidersHorizontal
 } from 'lucide-react';
 import * as pdfjsLib from 'pdfjs-dist/build/pdf.mjs';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
@@ -20,6 +22,7 @@ import modelUrl from './assets/label-model.onnx';
 import { BrandLogo } from './components/BrandLogo';
 import { FileDropzone } from './components/FileDropzone';
 import { ManualCropModal } from './components/ManualCropModal';
+import { PrinterGuideDrawer } from './components/PrinterGuideDrawer';
 import { GlobalDropOverlay } from './components/GlobalDropOverlay';
 import { IntakeNotice } from './components/IntakeNotice';
 import { WorkbenchSection } from './components/WorkbenchSection';
@@ -60,6 +63,13 @@ import {
   normalizeRotationDeg,
   renderCroppedLabelToCanvas
 } from './utils/labelRenderer';
+import {
+  ERROR_CATEGORIES,
+  getRecoveryTips,
+  classifyFileFormat,
+  detectBrowserFamily,
+  buildGitHubIssueUrl
+} from './utils/errorRecovery';
 import './App.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -84,7 +94,8 @@ const MAX_CANVAS_PIXELS = 16 * 1024 * 1024; // 16 MP
 const DEFAULT_ERROR_MESSAGE = {
   title: 'No shipping label found',
   detail:
-    'Please check that you uploaded a valid shipping label PDF or screenshot and try again.'
+    'Please check that you uploaded a valid shipping label PDF or screenshot and try again.',
+  category: ERROR_CATEGORIES.ZERO_DETECTION
 };
 
 function getFileExtension(fileName) {
@@ -97,6 +108,7 @@ function validateUploadedFile(file) {
   if (!file) {
     return {
       ok: false,
+      category: ERROR_CATEGORIES.VALIDATION,
       title: 'No file selected',
       detail: 'Please select a shipping label PDF, PNG, JPG, or WEBP file.'
     };
@@ -105,6 +117,7 @@ function validateUploadedFile(file) {
   if (file.size === 0) {
     return {
       ok: false,
+      category: ERROR_CATEGORIES.VALIDATION,
       title: 'Empty file',
       detail: 'The selected file is empty. Please upload a valid shipping label PDF or image.'
     };
@@ -114,6 +127,7 @@ function validateUploadedFile(file) {
     const maxMb = Math.round(MAX_FILE_SIZE_BYTES / (1024 * 1024));
     return {
       ok: false,
+      category: ERROR_CATEGORIES.FILE_SIZE,
       title: 'File too large',
       detail: `Files must be ${maxMb} MB or smaller. Please compress or split the document and try again.`
     };
@@ -126,6 +140,7 @@ function validateUploadedFile(file) {
     if (!ALLOWED_MIME_TYPES.has(mime)) {
       return {
         ok: false,
+        category: ERROR_CATEGORIES.VALIDATION,
         title: 'Unsupported file type',
         detail: 'Please upload a PDF, PNG, JPG, or WEBP shipping label.'
       };
@@ -136,6 +151,7 @@ function validateUploadedFile(file) {
   if (!ALLOWED_EXTENSIONS.has(ext)) {
     return {
       ok: false,
+      category: ERROR_CATEGORIES.VALIDATION,
       title: 'Unsupported file type',
       detail: 'Please upload a PDF, PNG, JPG, or WEBP shipping label.'
     };
@@ -224,6 +240,8 @@ function App() {
   const [errorMessage, setErrorMessage] = useState(null);
   const [sourcePageCount, setSourcePageCount] = useState(0);
   const [cropModalOpen, setCropModalOpen] = useState(false);
+  const [printerGuideOpen, setPrinterGuideOpen] = useState(false);
+  const [printNotice, setPrintNotice] = useState(null);
   const [batchPrintImages, setBatchPrintImages] = useState(null);
 
   const {
@@ -270,7 +288,9 @@ function App() {
   const objectUrlsRef = useRef([]);
   const sourceImageRef = useRef(null);
   const sourceTypeRef = useRef(null);
+  const lastFileTypeRef = useRef('unknown');
   const cropModalTriggerRef = useRef(null);
+  const printerGuideTriggerRef = useRef(null);
   const activeCropRef = useRef(null);
   const rotationDegRef = useRef(0);
   const fitModeRef = useRef(FIT_MODES.FIT);
@@ -1086,7 +1106,10 @@ function App() {
         setErrorMessage({
           title: 'Unable to render cropped label',
           detail:
-            'The source page image could not be decoded. Please try uploading the file again.'
+            'The source page image could not be decoded. Please try uploading the file again.',
+          category: ERROR_CATEGORIES.DECODE_FAILURE,
+          fileType: lastFileTypeRef.current,
+          pageCount: pdfTotalPagesRef.current || null
         });
         setStatus('error');
       }
@@ -1123,7 +1146,11 @@ function App() {
       });
       if (outcome.kind === 'worker-error') {
         announce('');
-        setErrorMessage(outcome.error);
+        setErrorMessage({
+          ...outcome.error,
+          fileType: lastFileTypeRef.current,
+          pageCount: pdfTotalPagesRef.current || null
+        });
         setStatus('error');
         return;
       }
@@ -1133,9 +1160,16 @@ function App() {
           pdfTotalPagesRef.current > scannedPageCountRef.current
             ? {
                 title: 'No shipping labels found in scanned pages',
-                detail: `Scanned ${scannedPageCountRef.current} of ${pdfTotalPagesRef.current} pages without finding a shipping label. Scan the next pages to continue.`
+                detail: `Scanned ${scannedPageCountRef.current} of ${pdfTotalPagesRef.current} pages without finding a shipping label. Scan the next pages to continue.`,
+                category: ERROR_CATEGORIES.ZERO_DETECTION,
+                fileType: lastFileTypeRef.current,
+                pageCount: pdfTotalPagesRef.current
               }
-            : DEFAULT_ERROR_MESSAGE
+            : {
+                ...DEFAULT_ERROR_MESSAGE,
+                fileType: lastFileTypeRef.current,
+                pageCount: pdfTotalPagesRef.current || null
+              }
         );
         setStatus('error');
         return;
@@ -1266,6 +1300,7 @@ function App() {
     setFitMode(FIT_MODES.FIT);
     setScanningProgress({ current: 0, total: 0 });
     setErrorMessage(null);
+    setPrintNotice(null);
     setSourcePageCount(0);
     setCropModalOpen(false);
     rejectPendingWorkerRequests();
@@ -1619,6 +1654,9 @@ function App() {
     async (uploadedFile) => {
       if (!uploadedFile || isUploadBlockedStatus(status)) return;
 
+      const detectedFileType = classifyFileFormat(uploadedFile);
+      lastFileTypeRef.current = detectedFileType;
+
       const validation = validateUploadedFile(uploadedFile);
       if (!validation.ok) {
         clearWorkingState();
@@ -1626,7 +1664,10 @@ function App() {
         setSourceFileName(uploadedFile.name || 'Unsupported file');
         setErrorMessage({
           title: validation.title,
-          detail: validation.detail
+          detail: validation.detail,
+          category: validation.category,
+          fileType: detectedFileType,
+          pageCount: null
         });
         setStatus('error');
         return;
@@ -1661,11 +1702,16 @@ function App() {
         if (err?.name === 'AbortError' || activeRunIdRef.current !== runId) {
           return;
         }
+        const capturedPageCount = pdfTotalPagesRef.current || null;
         activeRunIdRef.current += 1;
         clearWorkingState();
         announce('');
         setSourceFileName(uploadedFile.name || 'Pasted Image');
-        setErrorMessage(formatDetectorError(err));
+        setErrorMessage({
+          ...formatDetectorError(err),
+          fileType: detectedFileType,
+          pageCount: capturedPageCount
+        });
         setStatus('error');
       }
     },
@@ -1984,6 +2030,7 @@ function App() {
 
     const printUrl = processedImage;
     isPreparingPrintRef.current = true;
+    setPrintNotice(null);
     setBatchPrintImages(null);
     batchPrintImageRefs.current = [];
     pinPrintUrl(printUrl);
@@ -1996,6 +2043,12 @@ function App() {
         processedImageUrlRef.current !== printUrl
       ) {
         releasePrintUrl(printUrl);
+        if (isMountedRef.current && processedImageUrlRef.current === printUrl) {
+          const msg =
+            'Could not prepare the label for printing. Check Print Setup or download the 4×6 PNG instead.';
+          setPrintNotice(msg);
+          announce(msg);
+        }
         return;
       }
 
@@ -2009,6 +2062,10 @@ function App() {
     } catch {
       document.documentElement.removeAttribute(PRINT_ACTIVE_ATTR);
       releasePrintUrl(printUrl);
+      const msg =
+        'Your browser blocked or cancelled the print dialog. Allow popups/printing for this site, open Print Setup, or download the 4×6 PNG.';
+      setPrintNotice(msg);
+      announce(msg);
     } finally {
       isPreparingPrintRef.current = false;
     }
@@ -2029,6 +2086,7 @@ function App() {
       activeRunIdRef.current !== runId || !isMountedRef.current;
 
     isPreparingPrintRef.current = true;
+    setPrintNotice(null);
     setIsBatchExporting(true);
     const pinnedUrls = [];
 
@@ -2095,6 +2153,10 @@ function App() {
       document.documentElement.removeAttribute(PRINT_ACTIVE_ATTR);
       setBatchPrintImages(null);
       pinnedUrls.forEach(releasePrintUrl);
+      const msg =
+        'Your browser blocked or cancelled the batch print dialog. Allow popups/printing for this site, open Print Setup, or download the 4×6 PNGs.';
+      setPrintNotice(msg);
+      announce(msg);
     } finally {
       isPreparingPrintRef.current = false;
       setIsBatchExporting(false);
@@ -2235,6 +2297,22 @@ function App() {
     });
   }, []);
 
+  const openPrinterGuide = useCallback((triggerEl = null) => {
+    printerGuideTriggerRef.current = triggerEl || document.activeElement;
+    setPrinterGuideOpen(true);
+  }, []);
+
+  const closePrinterGuide = useCallback(() => {
+    setPrinterGuideOpen(false);
+    const trigger = printerGuideTriggerRef.current;
+    printerGuideTriggerRef.current = null;
+    requestAnimationFrame(() => {
+      if (trigger && typeof trigger.focus === 'function' && trigger.isConnected) {
+        trigger.focus();
+      }
+    });
+  }, []);
+
   const handleApplyManualCrop = useCallback(
     ({
       boundingBox,
@@ -2358,6 +2436,20 @@ function App() {
         ? 'Loading detector...'
         : sourceFileName;
 
+  const activeErrorCategory =
+    errorMessage?.category ||
+    (status === 'model-error'
+      ? ERROR_CATEGORIES.WORKER_INIT
+      : ERROR_CATEGORIES.ZERO_DETECTION);
+  const activeRecoveryTips = getRecoveryTips(activeErrorCategory);
+  const activeIssueUrl = buildGitHubIssueUrl({
+    category: activeErrorCategory,
+    fileType: errorMessage?.fileType || lastFileTypeRef.current,
+    pageCount:
+      errorMessage?.pageCount ?? (pdfTotalPages > 0 ? pdfTotalPages : null),
+    browserFamily: detectBrowserFamily()
+  });
+
   return (
     <>
       <div className="workbench-page" data-state={status}>
@@ -2405,6 +2497,14 @@ function App() {
               )}
               <span>{theme === 'dark' ? 'Light Ink' : 'Dark Ink'}</span>
             </button>
+            <button
+              type="button"
+              className="kraft-btn"
+              onClick={(e) => openPrinterGuide(e.currentTarget)}
+            >
+              <SlidersHorizontal size={14} aria-hidden="true" />
+              <span>Print Setup</span>
+            </button>
             <a
               href={COFFEE_URL}
               target="_blank"
@@ -2451,6 +2551,11 @@ function App() {
                 <p>
                   {errorMessage?.detail || MODEL_LOAD_ERROR_MESSAGE.detail}
                 </p>
+                <ul className="error-recovery-tips">
+                  {activeRecoveryTips.map((tip) => (
+                    <li key={tip}>{tip}</li>
+                  ))}
+                </ul>
                 <div className="source-actions-row">
                   <button
                     type="button"
@@ -2460,6 +2565,23 @@ function App() {
                     <RefreshCw size={14} aria-hidden="true" />
                     <span>Retry Loading Model</span>
                   </button>
+                  <button
+                    type="button"
+                    className="kraft-btn"
+                    onClick={(e) => openPrinterGuide(e.currentTarget)}
+                  >
+                    <SlidersHorizontal size={14} aria-hidden="true" />
+                    <span>Print Setup</span>
+                  </button>
+                  <a
+                    href={activeIssueUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="kraft-btn"
+                  >
+                    <ExternalLink size={14} aria-hidden="true" />
+                    <span>Report an Issue</span>
+                  </a>
                 </div>
               </div>
             )}
@@ -2756,6 +2878,11 @@ function App() {
                   {errorMessage?.title || DEFAULT_ERROR_MESSAGE.title}
                 </h3>
                 <p>{errorMessage?.detail || DEFAULT_ERROR_MESSAGE.detail}</p>
+                <ul className="error-recovery-tips">
+                  {activeRecoveryTips.map((tip) => (
+                    <li key={tip}>{tip}</li>
+                  ))}
+                </ul>
                 <div className="source-actions-row">
                   {hasMorePdfPages && (
                     <button
@@ -2796,9 +2923,26 @@ function App() {
                     className="kraft-btn"
                     onClick={() => fileInputRef.current?.click()}
                   >
-                    <Upload size={14} />
+                    <Upload size={14} aria-hidden="true" />
                     <span>Try Another File</span>
                   </button>
+                  <button
+                    type="button"
+                    className="kraft-btn"
+                    onClick={(e) => openPrinterGuide(e.currentTarget)}
+                  >
+                    <SlidersHorizontal size={14} aria-hidden="true" />
+                    <span>Print Setup</span>
+                  </button>
+                  <a
+                    href={activeIssueUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="kraft-btn"
+                  >
+                    <ExternalLink size={14} aria-hidden="true" />
+                    <span>Report a missed label</span>
+                  </a>
                   <button
                     type="button"
                     className="kraft-btn"
@@ -2854,6 +2998,41 @@ function App() {
           </div>
 
           {/* ORIENTATION & PRIMARY COMPLETION BAR */}
+          {printNotice && (
+            <div className="print-recovery-notice" role="status">
+              <div className="print-recovery-notice-header">
+                <p className="print-recovery-notice-text">{printNotice}</p>
+                <button
+                  type="button"
+                  className="intake-notice-dismiss"
+                  onClick={() => setPrintNotice(null)}
+                  aria-label="Dismiss print notice"
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
+              <div className="print-recovery-notice-actions">
+                <button
+                  type="button"
+                  className="kraft-btn"
+                  onClick={(e) => openPrinterGuide(e.currentTarget)}
+                >
+                  <SlidersHorizontal size={14} aria-hidden="true" />
+                  <span>Print Setup</span>
+                </button>
+                <button
+                  type="button"
+                  className="kraft-btn"
+                  disabled={status !== 'success' || !processedImage}
+                  onClick={handleDownloadSingle}
+                >
+                  <Download size={14} aria-hidden="true" />
+                  <span>Download 4×6 PNG</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="stage-controls-bar">
             <div
               className="transform-group"
@@ -2988,6 +3167,15 @@ function App() {
                     </button>
                   </>
                 )}
+                <button
+                  type="button"
+                  className="kraft-btn export-setup-btn"
+                  onClick={(e) => openPrinterGuide(e.currentTarget)}
+                  aria-label="Print Setup, open 4x6 thermal printer guide"
+                >
+                  <SlidersHorizontal size={14} aria-hidden="true" />
+                  <span>Print Setup</span>
+                </button>
               </div>
               {status === 'success' && activeDownloadFilename && (
                 <span className="export-filename-caption">
@@ -3011,6 +3199,10 @@ function App() {
             onCancel={closeManualCropModal}
             onApply={handleApplyManualCrop}
           />
+        )}
+
+        {printerGuideOpen && (
+          <PrinterGuideDrawer onClose={closePrinterGuide} />
         )}
       </div>
 
