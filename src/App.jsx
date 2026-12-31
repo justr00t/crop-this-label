@@ -7,6 +7,7 @@ import {
   Printer,
   Download,
   Coffee,
+  ShieldCheck,
   Sun,
   Moon,
   X
@@ -16,8 +17,16 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import modelUrl from './assets/label-model.onnx';
 import { BrandLogo } from './components/BrandLogo';
 import { FileDropzone } from './components/FileDropzone';
+import { GlobalDropOverlay } from './components/GlobalDropOverlay';
+import { IntakeNotice } from './components/IntakeNotice';
 import { WorkbenchSection } from './components/WorkbenchSection';
 import { useWorkbenchAccessibility } from './hooks/useWorkbenchAccessibility';
+import {
+  BUSY_DROP_NOTICE,
+  buildMultiFileNotice,
+  extractDroppedFiles,
+  hasFileDragPayload
+} from './utils/dragDrop';
 import {
   DETECTION_SIZE,
   computeDetectionScale,
@@ -26,13 +35,20 @@ import {
   canvasToObjectUrl
 } from './utils/pdfPipeline';
 import { buildPrintDocumentHtml } from './utils/printDocument';
+import {
+  LABEL_TARGET_WIDTH,
+  LABEL_TARGET_HEIGHT,
+  FIT_MODES,
+  normalizeRotationDeg,
+  renderCroppedLabelToCanvas
+} from './utils/labelRenderer';
 import './App.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 const CONFIG = {
-  TARGET_WIDTH: 1200,
-  TARGET_HEIGHT: 1800
+  TARGET_WIDTH: LABEL_TARGET_WIDTH,
+  TARGET_HEIGHT: LABEL_TARGET_HEIGHT
 };
 
 const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
@@ -131,6 +147,41 @@ function createInitError(message) {
 }
 
 const COFFEE_URL = 'https://buymeacoffee.com/cropthislabel';
+const THEME_STORAGE_KEY = 'crop-this-label-theme';
+const THEME_COLORS = {
+  light: '#f9f8f7',
+  dark: '#1a1919'
+};
+
+function readSavedTheme() {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'light' || saved === 'dark') {
+      return saved;
+    }
+  } catch {
+    // Ignore storage access errors in restricted browsing contexts.
+  }
+  return null;
+}
+
+function writeSavedTheme(nextTheme) {
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, nextTheme);
+    return true;
+  } catch {
+    // Ignore storage access errors in restricted browsing contexts.
+    return false;
+  }
+}
+
+function applyThemeToDocument(nextTheme) {
+  document.documentElement.setAttribute('data-theme', nextTheme);
+  const metaThemeColor = document.querySelector('meta[name="theme-color"]');
+  if (metaThemeColor) {
+    metaThemeColor.setAttribute('content', THEME_COLORS[nextTheme] || THEME_COLORS.light);
+  }
+}
 
 function App() {
   const [status, setStatus] = useState('ready');
@@ -138,12 +189,14 @@ function App() {
     () => document.documentElement.getAttribute('data-theme') || 'light'
   );
   const [isDragging, setIsDragging] = useState(false);
+  const [intakeNotice, setIntakeNotice] = useState(null);
   const [sourceFileName, setSourceFileName] = useState('Waiting for file');
   const [originalImage, setOriginalImage] = useState(null);
   const [processedImage, setProcessedImage] = useState(null);
   const [allDetections, setAllDetections] = useState([]);
   const [detectionIndex, setDetectionIndex] = useState(0);
   const [rotationDeg, setRotationDeg] = useState(0);
+  const [fitMode, setFitMode] = useState(FIT_MODES.FIT);
   const [scanningProgress, setScanningProgress] = useState({ current: 0, total: 0 });
   const [errorMessage, setErrorMessage] = useState(null);
 
@@ -158,6 +211,8 @@ function App() {
   } = useWorkbenchAccessibility(status);
 
   const statusRef = useRef(status);
+  const dragDepthRef = useRef(0);
+  const pendingFileRef = useRef(null);
   const hasAnnouncedEngineReadyRef = useRef(false);
   const workerRef = useRef(null);
   const workerReadyPromiseRef = useRef(null);
@@ -182,16 +237,49 @@ function App() {
   const thumbnailPromisesRef = useRef(new Map());
   const objectUrlsRef = useRef([]);
   const sourceImageRef = useRef(null);
+  const activeCropRef = useRef(null);
+  const rotationDegRef = useRef(0);
+  const fitModeRef = useRef(FIT_MODES.FIT);
   const totalPagesRef = useRef(0);
   const resultsAccumulator = useRef([]);
   const pagesFinished = useRef(0);
   const finalizeDetectionsRef = useRef(null);
+  const hasManualThemeOverrideRef = useRef(false);
 
   const toggleTheme = () => {
     const next = theme === 'dark' ? 'light' : 'dark';
     setTheme(next);
-    document.documentElement.setAttribute('data-theme', next);
+    applyThemeToDocument(next);
+    if (!writeSavedTheme(next)) {
+      hasManualThemeOverrideRef.current = true;
+    }
   };
+
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') {
+      return undefined;
+    }
+
+    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+    const handleSchemeChange = (event) => {
+      if (hasManualThemeOverrideRef.current || readSavedTheme() !== null) {
+        return;
+      }
+      const next = event.matches ? 'dark' : 'light';
+      setTheme(next);
+      applyThemeToDocument(next);
+    };
+
+    if (typeof mediaQuery.addEventListener === 'function') {
+      mediaQuery.addEventListener('change', handleSchemeChange);
+      return () => mediaQuery.removeEventListener('change', handleSchemeChange);
+    }
+    if (typeof mediaQuery.addListener === 'function') {
+      mediaQuery.addListener(handleSchemeChange);
+      return () => mediaQuery.removeListener(handleSchemeChange);
+    }
+    return undefined;
+  }, []);
 
   useEffect(() => {
     statusRef.current = status;
@@ -218,6 +306,7 @@ function App() {
     objectUrlsRef.current = [];
 
     sourceImageRef.current = null;
+    activeCropRef.current = null;
     pageThumbnailsRef.current = [];
     thumbnailPromisesRef.current.clear();
     totalPagesRef.current = 0;
@@ -497,36 +586,21 @@ function App() {
   );
 
   const drawCroppedOutput = useCallback(
-    (source, sx, sy, sw, sh, runId, seq) => {
+    (source, sx, sy, sw, sh, runId, seq, rotation = 0, mode = fitModeRef.current) => {
       const canvas = processedCanvasRef.current;
       if (!canvas) return false;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return false;
 
-      canvas.width = CONFIG.TARGET_WIDTH;
-      canvas.height = CONFIG.TARGET_HEIGHT;
-      ctx.fillStyle = 'white';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.save();
-      const isLandscape = sw > sh;
-      if (isLandscape) {
-        ctx.translate(canvas.width / 2, canvas.height / 2);
-        ctx.rotate((90 * Math.PI) / 180);
-        ctx.drawImage(
-          source,
-          sx,
-          sy,
-          sw,
-          sh,
-          -canvas.height / 2,
-          -canvas.width / 2,
-          canvas.height,
-          canvas.width
-        );
-      } else {
-        ctx.drawImage(source, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
-      }
-      ctx.restore();
+      const cropSpec = { source, sx, sy, sw, sh, runId };
+      activeCropRef.current = cropSpec;
+
+      const layout = renderCroppedLabelToCanvas(canvas, cropSpec, {
+        rotationDeg: rotation,
+        fitMode: mode,
+        targetWidth: CONFIG.TARGET_WIDTH,
+        targetHeight: CONFIG.TARGET_HEIGHT
+      });
+      if (!layout) return false;
+
       publishCanvasBlob(canvas, seq, () => {
         if (activeRunIdRef.current !== runId) return;
         const wasProcessing = statusRef.current === 'processing';
@@ -619,6 +693,7 @@ function App() {
         processedImageSeqRef.current !== seq;
 
       setDetectionIndex(index);
+      rotationDegRef.current = 0;
       setRotationDeg(0);
 
       const existingThumb = pageThumbnailsRef.current[pageIndex];
@@ -731,7 +806,10 @@ function App() {
     setAllDetections([]);
     setDetectionIndex(0);
     candidateOptionRefs.current = [];
+    rotationDegRef.current = 0;
     setRotationDeg(0);
+    fitModeRef.current = FIT_MODES.FIT;
+    setFitMode(FIT_MODES.FIT);
     setScanningProgress({ current: 0, total: 0 });
     setErrorMessage(null);
     rejectPendingWorkerRequests();
@@ -743,6 +821,8 @@ function App() {
 
   const reset = useCallback(() => {
     activeRunIdRef.current += 1;
+    pendingFileRef.current = null;
+    setIntakeNotice(null);
     clearWorkingState();
     setSourceFileName('Waiting for file');
     markUserReset();
@@ -752,6 +832,8 @@ function App() {
 
   const handleCancelProcessing = useCallback(() => {
     activeRunIdRef.current += 1;
+    pendingFileRef.current = null;
+    setIntakeNotice(null);
     rejectPendingWorkerRequests();
     spawnWorker();
     clearWorkingState();
@@ -1055,6 +1137,60 @@ function App() {
     },
     [status, clearWorkingState, processPdf, dispatchImageToWorker, announce]
   );
+  const handleIncomingFiles = useCallback(
+    (files) => {
+      if (!files || files.length === 0) return;
+      const currentStatus = statusRef.current;
+
+      if (currentStatus === 'processing') {
+        setIntakeNotice({ kind: 'busy', message: BUSY_DROP_NOTICE });
+        announce(BUSY_DROP_NOTICE);
+        return;
+      }
+
+      const primaryFile = files[0];
+
+      if (currentStatus === 'loading') {
+        pendingFileRef.current = primaryFile;
+        if (files.length > 1) {
+          const msg = buildMultiFileNotice(files.length, { queued: true });
+          setIntakeNotice({ kind: 'multi-file', message: msg });
+          announce(msg);
+        } else {
+          setIntakeNotice(null);
+          announce(
+            'File queued. It will start cropping automatically once the label detector finishes loading.'
+          );
+        }
+        return;
+      }
+
+      if (files.length > 1) {
+        const msg = buildMultiFileNotice(files.length);
+        setIntakeNotice({ kind: 'multi-file', message: msg });
+      } else {
+        setIntakeNotice(null);
+      }
+
+      processFile(primaryFile);
+    },
+    [processFile, announce]
+  );
+
+  useEffect(() => {
+    if (status === 'ready' && pendingFileRef.current) {
+      const queuedFile = pendingFileRef.current;
+      pendingFileRef.current = null;
+      processFile(queuedFile);
+    }
+  }, [status, processFile]);
+
+  useEffect(() => {
+    if (status !== 'processing') {
+      setIntakeNotice((prev) => (prev?.kind === 'busy' ? null : prev));
+    }
+  }, [status]);
+
   useEffect(() => {
     const handlePaste = (e) => {
       const items = e.clipboardData?.items;
@@ -1064,7 +1200,7 @@ function App() {
           const blob = item.getAsFile();
           if (blob) {
             e.preventDefault();
-            processFile(blob);
+            handleIncomingFiles([blob]);
             break;
           }
         }
@@ -1072,68 +1208,110 @@ function App() {
     };
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
-  }, [processFile]);
+  }, [handleIncomingFiles]);
+
+  useEffect(() => {
+    const resetDragState = () => {
+      dragDepthRef.current = 0;
+      setIsDragging(false);
+    };
+
+    const handleWindowDragEnter = (e) => {
+      if (!hasFileDragPayload(e.dataTransfer)) return;
+      e.preventDefault();
+      dragDepthRef.current += 1;
+      setIsDragging(true);
+    };
+
+    const handleWindowDragOver = (e) => {
+      if (!hasFileDragPayload(e.dataTransfer)) return;
+      e.preventDefault();
+      if (e.dataTransfer) {
+        try {
+          e.dataTransfer.dropEffect = 'copy';
+        } catch {
+          // Ignore read-only dropEffect in synthetic events
+        }
+      }
+    };
+
+    const handleWindowDragLeave = (e) => {
+      if (!hasFileDragPayload(e.dataTransfer) && dragDepthRef.current === 0) {
+        return;
+      }
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) {
+        setIsDragging(false);
+      }
+    };
+
+    const handleWindowDrop = (e) => {
+      const files = extractDroppedFiles(e.dataTransfer);
+      const isFileDrop = files.length > 0 || hasFileDragPayload(e.dataTransfer);
+      resetDragState();
+      if (!isFileDrop) return;
+      e.preventDefault();
+      if (files.length > 0) {
+        handleIncomingFiles(files);
+      }
+    };
+
+    const handleWindowKeyDown = (e) => {
+      if (e.key === 'Escape' && dragDepthRef.current > 0) {
+        resetDragState();
+      }
+    };
+
+    window.addEventListener('dragenter', handleWindowDragEnter);
+    window.addEventListener('dragover', handleWindowDragOver);
+    window.addEventListener('dragleave', handleWindowDragLeave);
+    window.addEventListener('drop', handleWindowDrop);
+    window.addEventListener('blur', resetDragState);
+    window.addEventListener('keydown', handleWindowKeyDown);
+
+    return () => {
+      window.removeEventListener('dragenter', handleWindowDragEnter);
+      window.removeEventListener('dragover', handleWindowDragOver);
+      window.removeEventListener('dragleave', handleWindowDragLeave);
+      window.removeEventListener('drop', handleWindowDrop);
+      window.removeEventListener('blur', resetDragState);
+      window.removeEventListener('keydown', handleWindowKeyDown);
+    };
+  }, [handleIncomingFiles]);
 
   const handleFileUpload = (e) => {
-    const file = e.target.files?.[0];
-    if (file) processFile(file);
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    if (files.length > 0) handleIncomingFiles(files);
   };
 
-  const handleDragOver = (e) => {
-    e.preventDefault();
-    if (status !== 'loading' && status !== 'processing') {
-      setIsDragging(true);
-    }
-  };
+  const rerenderActiveCrop = useCallback(
+    (nextRotation, nextFitMode) => {
+      const activeCrop = activeCropRef.current;
+      const canvas = processedCanvasRef.current;
+      if (!activeCrop || !canvas) return false;
 
-  const handleDragLeave = (e) => {
-    e.preventDefault();
-    setIsDragging(false);
-  };
+      const layout = renderCroppedLabelToCanvas(canvas, activeCrop, {
+        rotationDeg: nextRotation,
+        fitMode: nextFitMode,
+        targetWidth: CONFIG.TARGET_WIDTH,
+        targetHeight: CONFIG.TARGET_HEIGHT
+      });
+      if (!layout) return false;
 
-  const handleDrop = (e) => {
-    e.preventDefault();
-    setIsDragging(false);
-    const file = e.dataTransfer?.files?.[0];
-    if (file) processFile(file);
-  };
+      const seq = ++processedImageSeqRef.current;
+      publishCanvasBlob(canvas, seq);
+      return true;
+    },
+    [publishCanvasBlob]
+  );
 
   const handleRotate = (angle = 90) => {
-    if (!processedImage) return;
-    const canvas = processedCanvasRef.current;
-    if (!canvas || !canvas.width || !canvas.height) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const oldWidth = canvas.width;
-    const oldHeight = canvas.height;
-
-    const buffer = document.createElement('canvas');
-    buffer.width = oldWidth;
-    buffer.height = oldHeight;
-    const bufferCtx = buffer.getContext('2d');
-    if (!bufferCtx) return;
-    bufferCtx.drawImage(canvas, 0, 0);
-
-    if (angle % 180 !== 0) {
-      canvas.width = oldHeight;
-      canvas.height = oldWidth;
-    }
-
-    ctx.save();
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.translate(canvas.width / 2, canvas.height / 2);
-    ctx.rotate((angle * Math.PI) / 180);
-    ctx.drawImage(buffer, -oldWidth / 2, -oldHeight / 2);
-    ctx.restore();
-
-    buffer.width = 0;
-    buffer.height = 0;
-
-    const seq = ++processedImageSeqRef.current;
-    const nextRotation = (rotationDeg + angle) % 360;
+    if (!processedImage || !activeCropRef.current) return;
+    const nextRotation = normalizeRotationDeg(rotationDegRef.current + angle);
+    rotationDegRef.current = nextRotation;
     setRotationDeg(nextRotation);
-    publishCanvasBlob(canvas, seq);
+    if (!rerenderActiveCrop(nextRotation, fitModeRef.current)) return;
+
     announce(
       nextRotation === 0
         ? 'Label rotated to 0 degrees. Ready to print.'
@@ -1142,10 +1320,30 @@ function App() {
   };
 
   const handleResetRotation = () => {
-    if (allDetections[detectionIndex]) {
+    if (activeCropRef.current) {
+      rotationDegRef.current = 0;
+      setRotationDeg(0);
+      rerenderActiveCrop(0, fitModeRef.current);
+      announce('Label orientation reset to 0 degrees.');
+    } else if (allDetections[detectionIndex]) {
       applyCrop(allDetections[detectionIndex], detectionIndex);
       announce('Label orientation reset to 0 degrees.');
     }
+  };
+
+  const handleFitModeChange = (nextMode) => {
+    if (!processedImage || !activeCropRef.current || nextMode === fitModeRef.current) {
+      return;
+    }
+    fitModeRef.current = nextMode;
+    setFitMode(nextMode);
+    if (!rerenderActiveCrop(rotationDegRef.current, nextMode)) return;
+
+    announce(
+      nextMode === FIT_MODES.FIT
+        ? 'Fit Ratio enabled. Aspect ratio locked for 4 by 6 thermal printing.'
+        : 'Fill 4 by 6 enabled. Label scaled edge to edge.'
+    );
   };
 
   const handlePrint = () => {
@@ -1277,6 +1475,11 @@ function App() {
             </div>
           </div>
 
+          <span className="wasm-pill">
+            <ShieldCheck size={14} aria-hidden="true" />
+            <span>Local Processing · Files never leave your browser</span>
+          </span>
+
           <div className="masthead-actions">
             <button
               type="button"
@@ -1329,6 +1532,11 @@ function App() {
               style={{ display: 'none' }}
             />
 
+            <IntakeNotice
+              notice={intakeNotice}
+              onDismiss={() => setIntakeNotice(null)}
+            />
+
             {(status === 'loading' || status === 'ready') && (
               <>
                 <FileDropzone
@@ -1336,9 +1544,6 @@ function App() {
                   isDragging={isDragging}
                   triggerRef={dropzoneRef}
                   onBrowse={() => fileInputRef.current?.click()}
-                  onDragOver={handleDragOver}
-                  onDragLeave={handleDragLeave}
-                  onDrop={handleDrop}
                 />
 
                 <p className="progressive-hint">
@@ -1434,7 +1639,7 @@ function App() {
                       found
                     </h3>
                     <p>
-                      Cropped, straightened, and sized for a 4×6 thermal printer.
+                      Cropped, auto-oriented, and sized for a 4×6 thermal printer.
                     </p>
                     <div className="source-actions-row">
                       <button
@@ -1494,7 +1699,7 @@ function App() {
                         </div>
                         <span className="cand-score-pill">
                           {idx === 0
-                            ? 'Best Match'
+                            ? `Best Match · ${Math.round(cand.confidence * 100)}%`
                             : `${Math.round(cand.confidence * 100)}% Match`}
                         </span>
                       </button>
@@ -1537,7 +1742,7 @@ function App() {
           className="zone-stage"
           titleId="zoneStageTitle"
           title="STEP 2 · YOUR 4×6 LABEL"
-          meta={`4" × 6" · ${rotationDeg > 0 ? `ROTATED ${rotationDeg}°` : 'READY TO PRINT'}`}
+          meta={`4" × 6" · ${fitMode === FIT_MODES.FIT ? 'FIT LOCKED' : 'FILL 4×6'} · ${rotationDeg > 0 ? `ROTATED ${rotationDeg}°` : 'READY TO PRINT'}`}
         >
 
           <canvas ref={processedCanvasRef} style={{ display: 'none' }} />
@@ -1607,6 +1812,30 @@ function App() {
                 <RotateCcw size={14} />
                 <span>Reset</span>
               </button>
+              <div
+                className="fit-mode-toggle"
+                role="group"
+                aria-label="Label scaling mode"
+              >
+                <button
+                  type="button"
+                  className="fit-mode-btn"
+                  aria-pressed={fitMode === FIT_MODES.FIT}
+                  onClick={() => handleFitModeChange(FIT_MODES.FIT)}
+                  disabled={!processedImage}
+                >
+                  Fit Ratio
+                </button>
+                <button
+                  type="button"
+                  className="fit-mode-btn"
+                  aria-pressed={fitMode === FIT_MODES.FILL}
+                  onClick={() => handleFitModeChange(FIT_MODES.FILL)}
+                  disabled={!processedImage}
+                >
+                  Fill 4×6
+                </button>
+              </div>
             </div>
 
             <div className="export-group">
@@ -1638,6 +1867,7 @@ function App() {
           </div>
         </WorkbenchSection>
       </main>
+      <GlobalDropOverlay isOpen={isDragging} status={status} />
     </div>
   );
 }
