@@ -74,6 +74,12 @@
   --radius-ui: 4px;
   --shadow-ui: 4px 4px 0px var(--neutral-12);
   --shadow-ui-sm: 2px 2px 0px var(--neutral-12);
+  --shadow-ui-lg: 6px 6px 0px var(--neutral-12);
+
+  /* Manual Crop Modal Surfaces & Overlays */
+  --modal-backdrop: rgba(28, 25, 23, 0.6);
+  --crop-mask: rgba(28, 25, 23, 0.44);
+  --crop-mat: #eae4da;
 }
 
 [data-theme="dark"],
@@ -95,6 +101,9 @@
   --error-3: #331a18;
   --error-9: #e1524f;
   --error-11: #f49c95;
+  --modal-backdrop: rgba(0, 0, 0, 0.72);
+  --crop-mask: rgba(0, 0, 0, 0.54);
+  --crop-mat: #201e1c;
 }
 
 /* ==========================================================================
@@ -413,6 +422,8 @@ div.label-sheet-frame {
 button:focus-visible,
 a:focus-visible,
 [role="button"]:focus-visible,
+[role="application"]:focus-visible,
+[role="slider"]:focus-visible,
 .guide-faq summary:focus-visible,
 [tabindex="-1"]:focus-visible {
   outline: 2px solid var(--focus-ring);
