@@ -15,6 +15,8 @@ import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 import modelUrl from './assets/label-model.onnx';
 import { BrandLogo } from './components/BrandLogo';
+import { FileDropzone } from './components/FileDropzone';
+import { WorkbenchSection } from './components/WorkbenchSection';
 import {
   DETECTION_SIZE,
   computeDetectionScale,
@@ -22,6 +24,7 @@ import {
   extractDetectionImageData,
   canvasToObjectUrl
 } from './utils/pdfPipeline';
+import { buildPrintDocumentHtml } from './utils/printDocument';
 import './App.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -925,7 +928,7 @@ function App() {
 
   const processFile = useCallback(
     async (uploadedFile) => {
-      if (!uploadedFile || status === 'processing') return;
+      if (!uploadedFile || status === 'loading' || status === 'processing') return;
 
       const validation = validateUploadedFile(uploadedFile);
       if (!validation.ok) {
@@ -1001,7 +1004,7 @@ function App() {
 
   const handleDragOver = (e) => {
     e.preventDefault();
-    if (status !== 'processing') {
+    if (status !== 'loading' && status !== 'processing') {
       setIsDragging(true);
     }
   };
@@ -1097,14 +1100,11 @@ function App() {
     const ink = readToken('neutral-12') || 'black';
     const shadow = readToken('shadow-ui') || 'none';
 
+    const lang = document.documentElement.lang || 'en';
     const doc = pw.document;
-    doc.title = 'Crop This Label · 4×6 Thermal Print Stage';
-
-    const styleEl = doc.createElement('style');
-    styleEl.textContent =
-      `@media print{@page{size:4in 6in;margin:0}body{margin:0;padding:0;background:transparent}img{width:100%;height:100%;object-fit:contain;display:block;border:0;box-shadow:none}}` +
-      `@media screen{body{margin:0;padding:24px;background:${bg};color:${ink};display:flex;justify-content:center;align-items:center;min-height:100vh;box-sizing:border-box}img{max-height:88vh;width:auto;border:2px solid ${ink};box-shadow:${shadow};display:block}}`;
-    doc.head.appendChild(styleEl);
+    doc.open();
+    doc.write(buildPrintDocumentHtml({ lang, bg, ink, shadow }));
+    doc.close();
 
     const img = doc.createElement('img');
     img.alt = '4x6 Thermal Label';
@@ -1167,60 +1167,32 @@ function App() {
       {/* PROGRESSIVE FOCUS WORKBENCH (STEP 1 -> STEP 2 SEPARATED STATIONS) */}
       <main className="workbench-shell">
         {/* STEP 1: SOURCE DOCUMENT & INTAKE CONTROL */}
-        <section className="zone-intake" aria-labelledby="zoneIntakeTitle">
-          <div className="zone-header">
-            <span className="zone-title" id="zoneIntakeTitle">
-              STEP 1 · SOURCE DOCUMENT
-            </span>
-            <span className="zone-meta">{sourceFileName}</span>
-          </div>
-
+        <WorkbenchSection
+          className="zone-intake"
+          titleId="zoneIntakeTitle"
+          title="STEP 1 · SOURCE DOCUMENT"
+          meta={sourceFileName}
+        >
           <div className="intake-body">
             <input
               ref={fileInputRef}
               type="file"
               accept=".pdf,image/png,image/jpeg,image/webp"
               onChange={handleFileUpload}
-              disabled={status === 'processing'}
+              disabled={status === 'loading' || status === 'processing'}
               style={{ display: 'none' }}
             />
 
-            {status === 'ready' && (
+            {(status === 'loading' || status === 'ready') && (
               <>
-                <div
-                  className="dropzone-well"
-                  role="button"
-                  tabIndex={0}
-                  data-dragging={isDragging}
-                  onClick={() => fileInputRef.current?.click()}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      fileInputRef.current?.click();
-                    }
-                  }}
+                <FileDropzone
+                  status={status}
+                  isDragging={isDragging}
+                  onBrowse={() => fileInputRef.current?.click()}
                   onDragOver={handleDragOver}
                   onDragLeave={handleDragLeave}
                   onDrop={handleDrop}
-                >
-                  <div style={{ marginBottom: 'var(--space-3)' }}>
-                    <Upload size={28} />
-                  </div>
-                  <h2 className="dropzone-headline">
-                    Drop a shipping label PDF or screenshot
-                  </h2>
-                  <p className="dropzone-subcopy">
-                    Or click to browse · Press Ctrl+V to paste from clipboard ·
-                    Multi-page PDF, PNG, JPG, WEBP
-                  </p>
-                  <div className="format-tags">
-                    <span>[PDF MULTI-PAGE]</span>
-                    <span>[PNG]</span>
-                    <span>[JPG]</span>
-                    <span>[WEBP]</span>
-                    <span>[CTRL+V PASTE]</span>
-                  </div>
-                </div>
+                />
 
                 <p className="progressive-hint">
                   We'll automatically find and crop your 4×6 label.
@@ -1245,14 +1217,14 @@ function App() {
                   <span className="sheet-bbox-badge">SCANNING...</span>
                 </div>
                 <div className="source-summary">
-                  <h2>
+                  <h3>
                     {scanningProgress.total > 1
                       ? `Finding your shipping label (page ${Math.min(
                           scanningProgress.current + 1,
                           scanningProgress.total
                         )} of ${scanningProgress.total})...`
                       : 'Finding your shipping label...'}
-                  </h2>
+                  </h3>
                   <p>
                     Scanning your document and cropping it to 4×6 format.
                   </p>
@@ -1307,13 +1279,13 @@ function App() {
                     )}
                   </div>
                   <div className="source-summary">
-                    <h2>
+                    <h3>
                       {allDetections.length}{' '}
                       {allDetections.length === 1
                         ? 'shipping label'
                         : 'shipping labels'}{' '}
                       found
-                    </h2>
+                    </h3>
                     <p>
                       Cropped, straightened, and sized for a 4×6 thermal printer.
                     </p>
@@ -1373,7 +1345,7 @@ function App() {
 
             {status === 'error' && (
               <div className="error-callout" role="alert">
-                <h2>{errorMessage?.title || DEFAULT_ERROR_MESSAGE.title}</h2>
+                <h3>{errorMessage?.title || DEFAULT_ERROR_MESSAGE.title}</h3>
                 <p>{errorMessage?.detail || DEFAULT_ERROR_MESSAGE.detail}</p>
                 <div className="source-actions-row">
                   <button
@@ -1395,19 +1367,15 @@ function App() {
               </div>
             )}
           </div>
-        </section>
+        </WorkbenchSection>
 
         {/* STEP 2: CALIBRATED 4x6 THERMAL OUTPUT STAGE */}
-        <section className="zone-stage" aria-labelledby="zoneStageTitle">
-          <div className="zone-header">
-            <span className="zone-title" id="zoneStageTitle">
-              STEP 2 · YOUR 4×6 LABEL
-            </span>
-            <span className="zone-meta">
-              4" × 6" ·{' '}
-              {rotationDeg > 0 ? `ROTATED ${rotationDeg}°` : 'READY TO PRINT'}
-            </span>
-          </div>
+        <WorkbenchSection
+          className="zone-stage"
+          titleId="zoneStageTitle"
+          title="STEP 2 · YOUR 4×6 LABEL"
+          meta={`4" × 6" · ${rotationDeg > 0 ? `ROTATED ${rotationDeg}°` : 'READY TO PRINT'}`}
+        >
 
           <canvas ref={processedCanvasRef} style={{ display: 'none' }} />
 
@@ -1505,7 +1473,7 @@ function App() {
               </button>
             </div>
           </div>
-        </section>
+        </WorkbenchSection>
       </main>
     </div>
   );

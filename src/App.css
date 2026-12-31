@@ -43,7 +43,12 @@
   margin-bottom: var(--space-4);
 }
 
+.dropzone-trigger {
+  margin-bottom: var(--space-4);
+}
+
 .format-tags {
+  list-style: none;
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
@@ -136,7 +141,7 @@ section.zone-intake .source-sheet-preview .sheet-bbox-badge {
   font-variant-numeric: tabular-nums;
 }
 
-.source-summary h2 {
+.source-summary h3 {
   font-family: var(--font-display);
   font-size: var(--text-base);
   font-weight: 700;
@@ -209,7 +214,7 @@ section.zone-intake .error-callout {
   padding: var(--space-4);
 }
 
-section.zone-intake .error-callout h2 {
+section.zone-intake .error-callout h3 {
   font-family: var(--font-display);
   font-size: var(--text-base);
   font-weight: 700;
