@@ -6,10 +6,7 @@ export function FileDropzone({
   status = 'ready',
   isDragging = false,
   triggerRef,
-  onBrowse,
-  onDragOver,
-  onDragLeave,
-  onDrop
+  onBrowse
 }) {
   const descriptionId = useId();
   const isLoading = status === 'loading';
@@ -23,22 +20,6 @@ export function FileDropzone({
     onBrowse?.();
   };
 
-  const handleContainerDragOver = (e) => {
-    if (isDisabled) {
-      e.preventDefault();
-      return;
-    }
-    onDragOver?.(e);
-  };
-
-  const handleContainerDrop = (e) => {
-    if (isDisabled) {
-      e.preventDefault();
-      return;
-    }
-    onDrop?.(e);
-  };
-
   return (
     <div
       className="dropzone-well"
@@ -46,9 +27,6 @@ export function FileDropzone({
       data-dragging={isDragging}
       data-disabled={isDisabled || undefined}
       onClick={handleContainerClick}
-      onDragOver={handleContainerDragOver}
-      onDragLeave={onDragLeave}
-      onDrop={handleContainerDrop}
     >
       <div style={{ marginBottom: 'var(--space-3)' }}>
         <Upload size={28} aria-hidden="true" />

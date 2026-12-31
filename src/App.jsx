@@ -17,8 +17,16 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import modelUrl from './assets/label-model.onnx';
 import { BrandLogo } from './components/BrandLogo';
 import { FileDropzone } from './components/FileDropzone';
+import { GlobalDropOverlay } from './components/GlobalDropOverlay';
+import { IntakeNotice } from './components/IntakeNotice';
 import { WorkbenchSection } from './components/WorkbenchSection';
 import { useWorkbenchAccessibility } from './hooks/useWorkbenchAccessibility';
+import {
+  BUSY_DROP_NOTICE,
+  buildMultiFileNotice,
+  extractDroppedFiles,
+  hasFileDragPayload
+} from './utils/dragDrop';
 import {
   DETECTION_SIZE,
   computeDetectionScale,
@@ -181,6 +189,7 @@ function App() {
     () => document.documentElement.getAttribute('data-theme') || 'light'
   );
   const [isDragging, setIsDragging] = useState(false);
+  const [intakeNotice, setIntakeNotice] = useState(null);
   const [sourceFileName, setSourceFileName] = useState('Waiting for file');
   const [originalImage, setOriginalImage] = useState(null);
   const [processedImage, setProcessedImage] = useState(null);
@@ -202,6 +211,8 @@ function App() {
   } = useWorkbenchAccessibility(status);
 
   const statusRef = useRef(status);
+  const dragDepthRef = useRef(0);
+  const pendingFileRef = useRef(null);
   const hasAnnouncedEngineReadyRef = useRef(false);
   const workerRef = useRef(null);
   const workerReadyPromiseRef = useRef(null);
@@ -810,6 +821,8 @@ function App() {
 
   const reset = useCallback(() => {
     activeRunIdRef.current += 1;
+    pendingFileRef.current = null;
+    setIntakeNotice(null);
     clearWorkingState();
     setSourceFileName('Waiting for file');
     markUserReset();
@@ -819,6 +832,8 @@ function App() {
 
   const handleCancelProcessing = useCallback(() => {
     activeRunIdRef.current += 1;
+    pendingFileRef.current = null;
+    setIntakeNotice(null);
     rejectPendingWorkerRequests();
     spawnWorker();
     clearWorkingState();
@@ -1122,6 +1137,60 @@ function App() {
     },
     [status, clearWorkingState, processPdf, dispatchImageToWorker, announce]
   );
+  const handleIncomingFiles = useCallback(
+    (files) => {
+      if (!files || files.length === 0) return;
+      const currentStatus = statusRef.current;
+
+      if (currentStatus === 'processing') {
+        setIntakeNotice({ kind: 'busy', message: BUSY_DROP_NOTICE });
+        announce(BUSY_DROP_NOTICE);
+        return;
+      }
+
+      const primaryFile = files[0];
+
+      if (currentStatus === 'loading') {
+        pendingFileRef.current = primaryFile;
+        if (files.length > 1) {
+          const msg = buildMultiFileNotice(files.length, { queued: true });
+          setIntakeNotice({ kind: 'multi-file', message: msg });
+          announce(msg);
+        } else {
+          setIntakeNotice(null);
+          announce(
+            'File queued. It will start cropping automatically once the label detector finishes loading.'
+          );
+        }
+        return;
+      }
+
+      if (files.length > 1) {
+        const msg = buildMultiFileNotice(files.length);
+        setIntakeNotice({ kind: 'multi-file', message: msg });
+      } else {
+        setIntakeNotice(null);
+      }
+
+      processFile(primaryFile);
+    },
+    [processFile, announce]
+  );
+
+  useEffect(() => {
+    if (status === 'ready' && pendingFileRef.current) {
+      const queuedFile = pendingFileRef.current;
+      pendingFileRef.current = null;
+      processFile(queuedFile);
+    }
+  }, [status, processFile]);
+
+  useEffect(() => {
+    if (status !== 'processing') {
+      setIntakeNotice((prev) => (prev?.kind === 'busy' ? null : prev));
+    }
+  }, [status]);
+
   useEffect(() => {
     const handlePaste = (e) => {
       const items = e.clipboardData?.items;
@@ -1131,7 +1200,7 @@ function App() {
           const blob = item.getAsFile();
           if (blob) {
             e.preventDefault();
-            processFile(blob);
+            handleIncomingFiles([blob]);
             break;
           }
         }
@@ -1139,30 +1208,80 @@ function App() {
     };
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
-  }, [processFile]);
+  }, [handleIncomingFiles]);
+
+  useEffect(() => {
+    const resetDragState = () => {
+      dragDepthRef.current = 0;
+      setIsDragging(false);
+    };
+
+    const handleWindowDragEnter = (e) => {
+      if (!hasFileDragPayload(e.dataTransfer)) return;
+      e.preventDefault();
+      dragDepthRef.current += 1;
+      setIsDragging(true);
+    };
+
+    const handleWindowDragOver = (e) => {
+      if (!hasFileDragPayload(e.dataTransfer)) return;
+      e.preventDefault();
+      if (e.dataTransfer) {
+        try {
+          e.dataTransfer.dropEffect = 'copy';
+        } catch {
+          // Ignore read-only dropEffect in synthetic events
+        }
+      }
+    };
+
+    const handleWindowDragLeave = (e) => {
+      if (!hasFileDragPayload(e.dataTransfer) && dragDepthRef.current === 0) {
+        return;
+      }
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) {
+        setIsDragging(false);
+      }
+    };
+
+    const handleWindowDrop = (e) => {
+      const files = extractDroppedFiles(e.dataTransfer);
+      const isFileDrop = files.length > 0 || hasFileDragPayload(e.dataTransfer);
+      resetDragState();
+      if (!isFileDrop) return;
+      e.preventDefault();
+      if (files.length > 0) {
+        handleIncomingFiles(files);
+      }
+    };
+
+    const handleWindowKeyDown = (e) => {
+      if (e.key === 'Escape' && dragDepthRef.current > 0) {
+        resetDragState();
+      }
+    };
+
+    window.addEventListener('dragenter', handleWindowDragEnter);
+    window.addEventListener('dragover', handleWindowDragOver);
+    window.addEventListener('dragleave', handleWindowDragLeave);
+    window.addEventListener('drop', handleWindowDrop);
+    window.addEventListener('blur', resetDragState);
+    window.addEventListener('keydown', handleWindowKeyDown);
+
+    return () => {
+      window.removeEventListener('dragenter', handleWindowDragEnter);
+      window.removeEventListener('dragover', handleWindowDragOver);
+      window.removeEventListener('dragleave', handleWindowDragLeave);
+      window.removeEventListener('drop', handleWindowDrop);
+      window.removeEventListener('blur', resetDragState);
+      window.removeEventListener('keydown', handleWindowKeyDown);
+    };
+  }, [handleIncomingFiles]);
 
   const handleFileUpload = (e) => {
-    const file = e.target.files?.[0];
-    if (file) processFile(file);
-  };
-
-  const handleDragOver = (e) => {
-    e.preventDefault();
-    if (status !== 'loading' && status !== 'processing') {
-      setIsDragging(true);
-    }
-  };
-
-  const handleDragLeave = (e) => {
-    e.preventDefault();
-    setIsDragging(false);
-  };
-
-  const handleDrop = (e) => {
-    e.preventDefault();
-    setIsDragging(false);
-    const file = e.dataTransfer?.files?.[0];
-    if (file) processFile(file);
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    if (files.length > 0) handleIncomingFiles(files);
   };
 
   const rerenderActiveCrop = useCallback(
@@ -1412,6 +1531,11 @@ function App() {
               style={{ display: 'none' }}
             />
 
+            <IntakeNotice
+              notice={intakeNotice}
+              onDismiss={() => setIntakeNotice(null)}
+            />
+
             {(status === 'loading' || status === 'ready') && (
               <>
                 <FileDropzone
@@ -1419,9 +1543,6 @@ function App() {
                   isDragging={isDragging}
                   triggerRef={dropzoneRef}
                   onBrowse={() => fileInputRef.current?.click()}
-                  onDragOver={handleDragOver}
-                  onDragLeave={handleDragLeave}
-                  onDrop={handleDrop}
                 />
 
                 <p className="progressive-hint">
@@ -1745,6 +1866,7 @@ function App() {
           </div>
         </WorkbenchSection>
       </main>
+      <GlobalDropOverlay isOpen={isDragging} status={status} />
     </div>
   );
 }
