@@ -11,8 +11,12 @@ import {
   Sun,
   Moon
 } from 'lucide-react';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import pdfjsWorker from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 import { BrandLogo } from './components/BrandLogo';
 import './App.css';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorker;
 
 // ============================================================================
 // CLIENT-SIDE ONNX WEB WORKER LOGIC (YOLOv8 640x640 WASM INFERENCE)
@@ -167,7 +171,8 @@ function App() {
   const resultsAccumulator = useRef([]);
   const pagesFinished = useRef(0);
 
-  const getPdfLib = () => window.pdfjsLib || window['pdfjs-dist/build/pdf'];
+  const getPdfLib = () =>
+    window.pdfjsLib || window['pdfjs-dist/build/pdf'] || pdfjsLib;
 
   const toggleTheme = () => {
     const next = theme === 'dark' ? 'light' : 'dark';
@@ -277,22 +282,7 @@ function App() {
         }
       };
 
-      if (!getPdfLib()) {
-        const pdfScript = document.createElement('script');
-        pdfScript.src =
-          'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
-        pdfScript.onload = () => {
-          const lib = getPdfLib();
-          if (lib) {
-            lib.GlobalWorkerOptions.workerSrc =
-              'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-            setStatus((prev) => (prev === 'loading' ? 'ready' : prev));
-          }
-        };
-        document.body.appendChild(pdfScript);
-      } else {
-        setStatus((prev) => (prev === 'loading' ? 'ready' : prev));
-      }
+      setStatus((prev) => (prev === 'loading' ? 'ready' : prev));
     };
 
     initEnvironment();
@@ -342,7 +332,10 @@ function App() {
     async (file) => {
       const lib = getPdfLib();
       const arrayBuffer = await file.arrayBuffer();
-      const pdf = await lib.getDocument(arrayBuffer).promise;
+      const pdf = await lib.getDocument({
+        data: arrayBuffer,
+        isEvalSupported: false
+      }).promise;
       const numPages = pdf.numPages;
       setScanningProgress({ current: 0, total: numPages });
       const pages = [];
