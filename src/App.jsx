@@ -13,7 +13,8 @@ import {
   Sun,
   Moon,
   X,
-  Scissors
+  Scissors,
+  FileText
 } from 'lucide-react';
 import * as pdfjsLib from 'pdfjs-dist/build/pdf.mjs';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
@@ -23,8 +24,16 @@ import { FileDropzone } from './components/FileDropzone';
 import { ManualCropModal } from './components/ManualCropModal';
 import { GlobalDropOverlay } from './components/GlobalDropOverlay';
 import { IntakeNotice } from './components/IntakeNotice';
+import { ExportToast } from './components/ExportToast';
 import { WorkbenchSection } from './components/WorkbenchSection';
 import { useWorkbenchAccessibility } from './hooks/useWorkbenchAccessibility';
+import {
+  applyThemeToDocument,
+  createToastDismissalTimestamp,
+  isExportToastSuppressed,
+  readPreferences,
+  writePreferences
+} from './utils/preferences';
 import {
   BUSY_DROP_NOTICE,
   buildMultiFileNotice,
@@ -77,6 +86,7 @@ import {
   packDetectionsIntoSheets,
   renderPresetToCanvas
 } from './utils/sheetImposition';
+import { generateSampleCarrierSheetFile } from './utils/sampleCarrierSheet';
 import './App.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -178,47 +188,16 @@ function createInitError(message) {
 }
 
 const COFFEE_URL = 'https://buymeacoffee.com/cropthislabel';
-const THEME_STORAGE_KEY = 'crop-this-label-theme';
-const THEME_COLORS = {
-  light: '#f9f8f7',
-  dark: '#1a1919'
-};
-
-function readSavedTheme() {
-  try {
-    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (saved === 'light' || saved === 'dark') {
-      return saved;
-    }
-  } catch {
-    // Ignore storage access errors in restricted browsing contexts.
-  }
-  return null;
-}
-
-function writeSavedTheme(nextTheme) {
-  try {
-    window.localStorage.setItem(THEME_STORAGE_KEY, nextTheme);
-    return true;
-  } catch {
-    // Ignore storage access errors in restricted browsing contexts.
-    return false;
-  }
-}
-
-function applyThemeToDocument(nextTheme) {
-  document.documentElement.setAttribute('data-theme', nextTheme);
-  const metaThemeColor = document.querySelector('meta[name="theme-color"]');
-  if (metaThemeColor) {
-    metaThemeColor.setAttribute('content', THEME_COLORS[nextTheme] || THEME_COLORS.light);
-  }
-}
 
 function App() {
   const [status, setStatus] = useState('loading');
   const [theme, setTheme] = useState(
     () => document.documentElement.getAttribute('data-theme') || 'light'
   );
+  const [defaultRotationDeg, setDefaultRotationDeg] = useState(
+    () => readPreferences().defaultRotationDeg
+  );
+  const [exportToast, setExportToast] = useState(null);
   const [isDragging, setIsDragging] = useState(false);
   const [intakeNotice, setIntakeNotice] = useState(null);
   const [sourceFileName, setSourceFileName] = useState('Waiting for file');
@@ -226,13 +205,14 @@ function App() {
   const [processedImage, setProcessedImage] = useState(null);
   const [allDetections, setAllDetections] = useState([]);
   const [detectionIndex, setDetectionIndex] = useState(0);
-  const [rotationDeg, setRotationDeg] = useState(0);
+  const [rotationDeg, setRotationDeg] = useState(defaultRotationDeg);
   const [sortMode, setSortMode] = useState('page');
   const [labelStateById, setLabelStateById] = useState({});
   const [pdfTotalPages, setPdfTotalPages] = useState(0);
   const [scannedPageCount, setScannedPageCount] = useState(0);
   const [isScanningMore, setIsScanningMore] = useState(false);
   const [isBatchExporting, setIsBatchExporting] = useState(false);
+  const [isGeneratingSample, setIsGeneratingSample] = useState(false);
   const [fitMode, setFitMode] = useState(FIT_MODES.FIT);
   const [presetId, setPresetId] = useState(DEFAULT_PRESET_ID);
   const [selectedSlot, setSelectedSlot] = useState(0);
@@ -290,7 +270,9 @@ function App() {
   const sourceTypeRef = useRef(null);
   const cropModalTriggerRef = useRef(null);
   const activeCropRef = useRef(null);
-  const rotationDegRef = useRef(0);
+  const defaultRotationDegRef = useRef(defaultRotationDeg);
+  const rotationDegRef = useRef(rotationDeg);
+  const toastDismissedInSessionRef = useRef(false);
   const fitModeRef = useRef(FIT_MODES.FIT);
   const presetIdRef = useRef(DEFAULT_PRESET_ID);
   const lastThermalPresetRef = useRef(DEFAULT_PRESET_ID);
@@ -321,10 +303,35 @@ function App() {
     const next = theme === 'dark' ? 'light' : 'dark';
     setTheme(next);
     applyThemeToDocument(next);
-    if (!writeSavedTheme(next)) {
+    const { ok } = writePreferences({ theme: next });
+    if (!ok) {
       hasManualThemeOverrideRef.current = true;
     }
   };
+
+  const triggerExportToast = useCallback((kind, count = 1) => {
+    if (toastDismissedInSessionRef.current) return;
+    if (isExportToastSuppressed(readPreferences())) return;
+
+    const message =
+      kind === 'print'
+        ? count > 1
+          ? `${count} labels sent to printer.`
+          : '4×6 label sent to printer.'
+        : count > 1
+          ? `${count} label PNGs downloaded.`
+          : '4×6 label PNG downloaded.';
+
+    setExportToast({ kind, message });
+  }, []);
+
+  const dismissExportToast = useCallback(() => {
+    toastDismissedInSessionRef.current = true;
+    setExportToast(null);
+    writePreferences({
+      toastDismissedUntil: createToastDismissalTimestamp()
+    });
+  }, []);
 
   useEffect(() => {
     if (typeof window.matchMedia !== 'function') {
@@ -333,7 +340,7 @@ function App() {
 
     const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
     const handleSchemeChange = (event) => {
-      if (hasManualThemeOverrideRef.current || readSavedTheme() !== null) {
+      if (hasManualThemeOverrideRef.current || readPreferences().theme !== null) {
         return;
       }
       const next = event.matches ? 'dark' : 'light';
@@ -739,7 +746,7 @@ function App() {
       const next = {
         ...prev,
         [labelId]: {
-          rotationDeg: 0,
+          rotationDeg: defaultRotationDegRef.current,
           printed: false,
           downloaded: false,
           ...(prev[labelId] || {}),
@@ -758,7 +765,7 @@ function App() {
       for (const id of labelIds) {
         if (!id) continue;
         next[id] = {
-          rotationDeg: 0,
+          rotationDeg: defaultRotationDegRef.current,
           printed: false,
           downloaded: false,
           ...(next[id] || {}),
@@ -941,7 +948,8 @@ function App() {
         const savedRot =
           cand.id === activeLabelIdRef.current
             ? rotationDegRef.current
-            : labelStateByIdRef.current[cand.id]?.rotationDeg || 0;
+            : labelStateByIdRef.current[cand.id]?.rotationDeg ??
+              defaultRotationDegRef.current;
         drawLabelInSheetSlot(ctx, preset, slotIdx, cropSpec, savedRot);
       }
 
@@ -1168,7 +1176,8 @@ function App() {
       const savedRotation =
         overrideRotationDeg !== null
           ? ((overrideRotationDeg % 360) + 360) % 360
-          : labelStateByIdRef.current[detection.id]?.rotationDeg || 0;
+          : labelStateByIdRef.current[detection.id]?.rotationDeg ??
+            defaultRotationDegRef.current;
 
       activeLabelIdRef.current = detection.id || null;
       detectionIndexRef.current = index;
@@ -1430,8 +1439,8 @@ function App() {
     detectionIndexRef.current = 0;
     setDetectionIndex(0);
     candidateOptionRefs.current = [];
-    rotationDegRef.current = 0;
-    setRotationDeg(0);
+    rotationDegRef.current = defaultRotationDegRef.current;
+    setRotationDeg(defaultRotationDegRef.current);
     setSortMode('page');
     sortModeRef.current = 'page';
     setLabelStateById({});
@@ -1897,6 +1906,35 @@ function App() {
     [processFile, announce]
   );
 
+  const handleLoadSampleSheet = useCallback(async () => {
+    if (isGeneratingSample || statusRef.current !== 'ready') {
+      return;
+    }
+
+    setIsGeneratingSample(true);
+    setIntakeNotice(null);
+    try {
+      const sampleFile = await generateSampleCarrierSheetFile();
+      if (!isMountedRef.current || statusRef.current !== 'ready') {
+        return;
+      }
+      await processFile(sampleFile);
+    } catch {
+      if (!isMountedRef.current) return;
+      announce('');
+      setErrorMessage({
+        title: 'Could not generate sample carrier sheet',
+        detail:
+          'Your browser could not encode the synthetic sample sheet. Try uploading a shipping label file directly.'
+      });
+      setStatus('error');
+    } finally {
+      if (isMountedRef.current) {
+        setIsGeneratingSample(false);
+      }
+    }
+  }, [isGeneratingSample, processFile, announce]);
+
   useEffect(() => {
     if (status === 'ready' && pendingFileRef.current) {
       const queuedFile = pendingFileRef.current;
@@ -2106,6 +2144,9 @@ function App() {
     const nextRotation = normalizeRotationDeg(rotationDegRef.current + angle);
     rotationDegRef.current = nextRotation;
     setRotationDeg(nextRotation);
+    defaultRotationDegRef.current = nextRotation;
+    setDefaultRotationDeg(nextRotation);
+    writePreferences({ defaultRotationDeg: nextRotation });
     const activeId = activeLabelIdRef.current;
     if (activeId) {
       updateLabelState(activeId, { rotationDeg: nextRotation });
@@ -2120,6 +2161,9 @@ function App() {
   };
 
   const handleResetRotation = () => {
+    defaultRotationDegRef.current = 0;
+    setDefaultRotationDeg(0);
+    writePreferences({ defaultRotationDeg: 0 });
     const activeDetection = allDetections[detectionIndex];
     if (activeDetection?.id) {
       updateLabelState(activeDetection.id, { rotationDeg: 0 });
@@ -2394,6 +2438,7 @@ function App() {
       document.documentElement.setAttribute(PRINT_ACTIVE_ATTR, 'true');
       isPreparingPrintRef.current = false;
       window.print();
+      triggerExportToast('print', 1);
     } catch {
       document.documentElement.removeAttribute(PRINT_ACTIVE_ATTR);
       if (savedDocumentTitleRef.current !== null) {
@@ -2464,7 +2509,9 @@ function App() {
             return;
           }
           const cand = allDetections[i];
-          const savedRot = labelStateByIdRef.current[cand.id]?.rotationDeg || 0;
+          const savedRot =
+            labelStateByIdRef.current[cand.id]?.rotationDeg ??
+            defaultRotationDegRef.current;
           const url = await renderDetectionBlobUrl(cand, savedRot, isStale);
           if (url) {
             pinPrintUrl(url);
@@ -2523,6 +2570,7 @@ function App() {
       document.documentElement.setAttribute(PRINT_ACTIVE_ATTR, 'true');
       isPreparingPrintRef.current = false;
       window.print();
+      triggerExportToast('print', renderedEntries.length);
     } catch {
       document.documentElement.removeAttribute(PRINT_ACTIVE_ATTR);
       if (savedDocumentTitleRef.current !== null) {
@@ -2548,6 +2596,7 @@ function App() {
     if (activeCand?.id) {
       updateLabelState(activeCand.id, { downloaded: true });
     }
+    triggerExportToast('download', 1);
   };
 
   const handleDownloadAll = async () => {
@@ -2597,12 +2646,15 @@ function App() {
               sheets.length === 1 ? 'file' : 'files'
             }.`
           );
+          triggerExportToast('download', downloadedIds.length);
         }
       } else {
         for (let i = 0; i < allDetections.length; i++) {
           if (isStale()) return;
           const cand = allDetections[i];
-          const savedRot = labelStateByIdRef.current[cand.id]?.rotationDeg || 0;
+          const savedRot =
+            labelStateByIdRef.current[cand.id]?.rotationDeg ??
+            defaultRotationDegRef.current;
           const url = await renderDetectionBlobUrl(cand, savedRot, isStale);
           if (!url || isStale()) continue;
           const link = document.createElement('a');
@@ -2620,6 +2672,7 @@ function App() {
         if (downloadedIds.length > 0 && !isStale()) {
           markLabelsState(downloadedIds, { downloaded: true });
           announce(`Downloaded ${downloadedIds.length} label PNG files.`);
+          triggerExportToast('download', downloadedIds.length);
         }
       }
     } finally {
@@ -2959,6 +3012,20 @@ function App() {
                   onBrowse={() => fileInputRef.current?.click()}
                 />
 
+                {status === 'ready' && (
+                  <div className="sample-intake-row">
+                    <button
+                      type="button"
+                      className="kraft-btn sample-sheet-btn"
+                      onClick={handleLoadSampleSheet}
+                      disabled={status === 'processing' || isGeneratingSample}
+                    >
+                      <FileText size={14} aria-hidden="true" />
+                      <span>Load Sample Carrier Sheet</span>
+                    </button>
+                  </div>
+                )}
+
                 <p className="progressive-hint">
                   We'll automatically find and crop your 4×6 label.
                 </p>
@@ -3173,7 +3240,7 @@ function App() {
                       const candState = cand.id
                         ? labelStateById[cand.id]
                         : null;
-                      const candRot = candState?.rotationDeg || 0;
+                      const candRot = candState?.rotationDeg ?? defaultRotationDeg;
                       const isPrinted = Boolean(candState?.printed);
                       const isSaved = Boolean(candState?.downloaded);
                       const isBestMatch = cand.id === bestMatchId;
@@ -3607,6 +3674,12 @@ function App() {
         </WorkbenchSection>
       </main>
         <GlobalDropOverlay isOpen={isDragging} status={status} />
+
+        <ExportToast
+          toast={exportToast}
+          coffeeUrl={COFFEE_URL}
+          onDismiss={dismissExportToast}
+        />
 
         {cropModalOpen && (
           <ManualCropModal
