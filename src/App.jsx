@@ -154,6 +154,7 @@ function App() {
   const activeRunIdRef = useRef(0);
   const cropRequestIdRef = useRef(0);
   const fileInputRef = useRef(null);
+  const candidateOptionRefs = useRef([]);
   const processedCanvasRef = useRef(null);
   const processedImageUrlRef = useRef(null);
   const processedImageSeqRef = useRef(0);
@@ -671,6 +672,7 @@ function App() {
     setProcessedImage(null);
     setAllDetections([]);
     setDetectionIndex(0);
+    candidateOptionRefs.current = [];
     setRotationDeg(0);
     setScanningProgress({ current: 0, total: 0 });
     setErrorMessage(null);
@@ -1126,7 +1128,47 @@ function App() {
     doc.body.appendChild(img);
   };
 
-  const activeCand = allDetections[detectionIndex] || null;
+  const activeDetectionIndex =
+    detectionIndex >= 0 && detectionIndex < allDetections.length
+      ? detectionIndex
+      : 0;
+  const activeCand = allDetections[activeDetectionIndex] || null;
+
+  useEffect(() => {
+    candidateOptionRefs.current.length = allDetections.length;
+  }, [allDetections.length]);
+
+  const handleCandidateOptionKeyDown = useCallback(
+    (event, currentIdx) => {
+      const count = allDetections.length;
+      if (count === 0) return;
+
+      let nextIdx;
+      switch (event.key) {
+        case 'ArrowDown':
+          nextIdx = (currentIdx + 1) % count;
+          break;
+        case 'ArrowUp':
+          nextIdx = (currentIdx - 1 + count) % count;
+          break;
+        case 'Home':
+          nextIdx = 0;
+          break;
+        case 'End':
+          nextIdx = count - 1;
+          break;
+        default:
+          return;
+      }
+
+      event.preventDefault();
+      candidateOptionRefs.current[nextIdx]?.focus();
+      if (nextIdx !== activeDetectionIndex && allDetections[nextIdx]) {
+        applyCrop(allDetections[nextIdx], nextIdx);
+      }
+    },
+    [allDetections, activeDetectionIndex, applyCrop]
+  );
   return (
     <div className="workbench-page" data-state={status}>
       {/* TOP INSTRUMENT BAR / MASTHEAD */}
@@ -1302,7 +1344,7 @@ function App() {
                     )}
                     {activeCand && (
                       <span className="sheet-bbox-badge">
-                        Label #{detectionIndex + 1}
+                        Label #{activeDetectionIndex + 1}
                       </span>
                     )}
                   </div>
@@ -1337,36 +1379,45 @@ function App() {
                   </div>
                 </div>
 
-                <div
-                  className="candidate-strip"
-                  role="listbox"
-                  aria-label="Found Labels"
-                >
-                  <span className="strip-heading">
+                <div className="candidate-strip">
+                  <span id="candidate-strip-heading" className="strip-heading">
                     Found Labels ({allDetections.length}):
                   </span>
-                  {allDetections.map((cand, idx) => (
-                    <button
-                      key={`${cand.pageNum}-${idx}`}
-                      type="button"
-                      role="option"
-                      aria-selected={idx === detectionIndex}
-                      className="cand-btn"
-                      onClick={() => applyCrop(cand, idx)}
-                    >
-                      <div>
-                        <span className="cand-meta-primary">
-                          Label #{idx + 1} · Page {cand.pageNum || 1} of{' '}
-                          {cand.pageTotal || 1}
+                  <div
+                    className="candidate-listbox"
+                    role="listbox"
+                    aria-labelledby="candidate-strip-heading"
+                  >
+                    {allDetections.map((cand, idx) => (
+                      <button
+                        key={`${cand.pageNum}-${idx}`}
+                        ref={(el) => {
+                          candidateOptionRefs.current[idx] = el;
+                        }}
+                        type="button"
+                        role="option"
+                        aria-selected={idx === activeDetectionIndex}
+                        tabIndex={idx === activeDetectionIndex ? 0 : -1}
+                        className="cand-btn"
+                        onClick={() => applyCrop(cand, idx)}
+                        onKeyDown={(event) =>
+                          handleCandidateOptionKeyDown(event, idx)
+                        }
+                      >
+                        <div>
+                          <span className="cand-meta-primary">
+                            Label #{idx + 1} · Page {cand.pageNum || 1} of{' '}
+                            {cand.pageTotal || 1}
+                          </span>
+                        </div>
+                        <span className="cand-score-pill">
+                          {idx === 0
+                            ? 'Best Match'
+                            : `${Math.round(cand.confidence * 100)}% Match`}
                         </span>
-                      </div>
-                      <span className="cand-score-pill">
-                        {idx === 0
-                          ? 'Best Match'
-                          : `${Math.round(cand.confidence * 100)}% Match`}
-                      </span>
-                    </button>
-                  ))}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </>
             )}
