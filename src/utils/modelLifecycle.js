@@ -4,14 +4,16 @@ export const MODEL_LOAD_ERROR_MESSAGE = {
   title: 'Label detector failed to load',
   detail:
     'Could not load the local label detector. Check your connection and try again.',
-  canReloadModel: true
+  canReloadModel: true,
+  category: 'worker_init'
 };
 
 export const DETECTOR_RUNTIME_ERROR_MESSAGE = {
   title: 'Label detector encountered an error',
   detail:
     'The local label detector could not scan your file. Reload the model and try again.',
-  canReloadModel: true
+  canReloadModel: true,
+  category: 'worker_init'
 };
 
 const MODEL_LOAD_ERROR_PATTERNS = [
@@ -72,7 +74,8 @@ export function formatDetectorError(error) {
     detail:
       message ||
       'Please check that you uploaded a valid shipping label PDF or screenshot and try again.',
-    canReloadModel: false
+    canReloadModel: false,
+    category: 'decode_failure'
   };
 }
 

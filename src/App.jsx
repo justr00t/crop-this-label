@@ -13,6 +13,9 @@ import {
   Sun,
   Moon,
   X,
+  Scissors,
+  ExternalLink,
+  SlidersHorizontal,
   FileText
 } from 'lucide-react';
 import * as pdfjsLib from 'pdfjs-dist/build/pdf.mjs';
@@ -21,6 +24,7 @@ import modelUrl from './assets/label-model.onnx';
 import { BrandLogo } from './components/BrandLogo';
 import { FileDropzone } from './components/FileDropzone';
 import { ManualCropModal } from './components/ManualCropModal';
+import { PrinterGuideDrawer } from './components/PrinterGuideDrawer';
 import { GlobalDropOverlay } from './components/GlobalDropOverlay';
 import { IntakeNotice } from './components/IntakeNotice';
 import { IntakeQueueStrip } from './components/IntakeQueueStrip';
@@ -60,9 +64,20 @@ import {
   sortDetections,
   findBestMatchId,
   buildLabelFilename,
+  buildLabelPdfFilename,
+  buildBatchPdfFilename,
   getBatchProgressSummary
 } from './utils/batchWorkflow';
-import { PRINT_ACTIVE_ATTR, waitForImageReady } from './utils/printSheet';
+import {
+  create4x6PdfFromSources,
+  triggerPdfDownload,
+  clearCanvas
+} from './utils/pdfExport';
+import {
+  PRINT_ACTIVE_ATTR,
+  waitForImageReady,
+  syncDynamicPrintStyle
+} from './utils/printSheet';
 import {
   MODEL_STARTUP_TIMEOUT_MS,
   MODEL_LOAD_ERROR_MESSAGE,
@@ -72,23 +87,40 @@ import {
   resolvePdfCompletionOutcome
 } from './utils/modelLifecycle';
 import {
-  LABEL_TARGET_WIDTH,
-  LABEL_TARGET_HEIGHT,
   FIT_MODES,
   THERMAL_PRESETS,
   MARGIN_OPTIONS_MM,
   normalizeRotationDeg,
   renderCroppedLabelToCanvas
 } from './utils/labelRenderer';
+import {
+  PRESET_GROUPS,
+  DEFAULT_PRESET_ID,
+  getPresetById,
+  getPresetsByGroup,
+  isSheetPreset,
+  buildPresetExportFilename
+} from './utils/labelPresets';
+import {
+  initPresetSheetCanvas,
+  drawLabelInSheetSlot,
+  drawSheetCutGuides,
+  packDetectionsIntoSheets,
+  renderPresetToCanvas
+} from './utils/sheetImposition';
+import {
+  ERROR_CATEGORIES,
+  getRecoveryTips,
+  classifyFileFormat,
+  detectBrowserFamily,
+  buildGitHubIssueUrl
+} from './utils/errorRecovery';
 import { generateSampleCarrierSheetFile } from './utils/sampleCarrierSheet';
 import './App.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
-const CONFIG = {
-  TARGET_WIDTH: LABEL_TARGET_WIDTH,
-  TARGET_HEIGHT: LABEL_TARGET_HEIGHT
-};
+const DEFAULT_DOCUMENT_TITLE = 'Crop This Label — 4×6 Thermal & Sheet Label Cropper';
 
 const PDF_RENDER_SCALE = 4.0;
 const MAX_CANVAS_EDGE = 4096;
@@ -103,7 +135,8 @@ const THERMAL_PRESET_OPTIONS = [
 const DEFAULT_ERROR_MESSAGE = {
   title: 'No shipping label found',
   detail:
-    'Please check that you uploaded a valid shipping label PDF or screenshot and try again.'
+    'Please check that you uploaded a valid shipping label PDF or screenshot and try again.',
+  category: ERROR_CATEGORIES.ZERO_DETECTION
 };
 
 function createResourceBucket() {
@@ -171,6 +204,7 @@ function App() {
   const [scannedPageCount, setScannedPageCount] = useState(0);
   const [isScanningMore, setIsScanningMore] = useState(false);
   const [isBatchExporting, setIsBatchExporting] = useState(false);
+  const [isPdfExporting, setIsPdfExporting] = useState(false);
   const [isGeneratingSample, setIsGeneratingSample] = useState(false);
   const [fitMode, setFitMode] = useState(() => initialPrefsRef.current.fitMode);
   const [thermalPreset, setThermalPreset] = useState(
@@ -179,10 +213,16 @@ function App() {
   const [marginMm, setMarginMm] = useState(
     () => initialPrefsRef.current.marginMm
   );
+  const [presetId, setPresetId] = useState(DEFAULT_PRESET_ID);
+  const [selectedSlot, setSelectedSlot] = useState(0);
+  const [sheetPlacement, setSheetPlacement] = useState('single');
+  const [showCutGuides, setShowCutGuides] = useState(true);
   const [scanningProgress, setScanningProgress] = useState({ current: 0, total: 0 });
   const [errorMessage, setErrorMessage] = useState(null);
   const [sourcePageCount, setSourcePageCount] = useState(0);
   const [cropModalOpen, setCropModalOpen] = useState(false);
+  const [printerGuideOpen, setPrinterGuideOpen] = useState(false);
+  const [printNotice, setPrintNotice] = useState(null);
   const [batchPrintImages, setBatchPrintImages] = useState(null);
 
   const {
@@ -227,7 +267,9 @@ function App() {
   const batchPrintImageRefs = useRef([]);
   const isPreparingPrintRef = useRef(false);
   const isMountedRef = useRef(true);
+  const lastFileTypeRef = useRef('unknown');
   const cropModalTriggerRef = useRef(null);
+  const printerGuideTriggerRef = useRef(null);
   const activeCropRef = useRef(null);
   const defaultRotationDegRef = useRef(defaultRotationDeg);
   const rotationDegRef = useRef(rotationDeg);
@@ -236,6 +278,15 @@ function App() {
   const thermalPresetRef = useRef(initialPrefsRef.current.thermalPreset);
   const marginMmRef = useRef(initialPrefsRef.current.marginMm);
   const handleIncomingFilesRef = useRef(null);
+  const presetIdRef = useRef(DEFAULT_PRESET_ID);
+  const lastThermalPresetRef = useRef(DEFAULT_PRESET_ID);
+  const lastSheetPresetRef = useRef('letter-2up');
+  const selectedSlotRef = useRef(0);
+  const sheetPlacementRef = useRef('single');
+  const showCutGuidesRef = useRef(true);
+  const allDetectionsRef = useRef([]);
+  const detectionIndexRef = useRef(0);
+  const savedDocumentTitleRef = useRef(null);
   const totalPagesRef = useRef(0);
   const pdfTotalPagesRef = useRef(0);
   const scannedPageCountRef = useRef(0);
@@ -313,6 +364,15 @@ function App() {
   useEffect(() => {
     statusRef.current = status;
   }, [status]);
+
+  const activePreset = getPresetById(presetId);
+  const activeIsSheet = isSheetPreset(activePreset);
+  const thermalPresets = getPresetsByGroup(PRESET_GROUPS.THERMAL);
+  const sheetPresets = getPresetsByGroup(PRESET_GROUPS.SHEET);
+
+  useEffect(() => {
+    syncDynamicPrintStyle(activePreset);
+  }, [activePreset]);
 
   const revokeProcessedImageUrl = useCallback((url) => {
     if (!url || !url.startsWith('blob:')) return;
@@ -697,7 +757,8 @@ function App() {
       savedRotationDeg,
       savedFitMode = fitModeRef.current,
       savedThermalPreset = thermalPresetRef.current,
-      savedMarginMm = marginMmRef.current
+      savedMarginMm = marginMmRef.current,
+      savedPresetId = presetIdRef.current
     ) => {
       if (!queueItemId || !labelId || !url) return;
       const bucket = queueResourcesRef.current.get(queueItemId);
@@ -708,7 +769,8 @@ function App() {
         rotationDeg: savedRotationDeg,
         fitMode: savedFitMode,
         thermalPreset: savedThermalPreset,
-        marginMm: savedMarginMm
+        marginMm: savedMarginMm,
+        presetId: savedPresetId
       });
       if (
         prev &&
@@ -843,7 +905,8 @@ function App() {
             cacheMeta.rotationDeg || 0,
             cacheMeta.fitMode || fitModeRef.current,
             cacheMeta.thermalPreset || thermalPresetRef.current,
-            cacheMeta.marginMm ?? marginMmRef.current
+            cacheMeta.marginMm ?? marginMmRef.current,
+            cacheMeta.presetId || presetIdRef.current
           );
         }
         releaseProcessedImageUrl(nextUrl);
@@ -867,7 +930,8 @@ function App() {
       savedRotationDeg = 0,
       mode = fitModeRef.current,
       preset = thermalPresetRef.current,
-      margin = marginMmRef.current
+      margin = marginMmRef.current,
+      targetPreset = getPresetById(presetIdRef.current)
     ) => {
       if (!targetCanvas) return false;
       return Boolean(
@@ -879,80 +943,13 @@ function App() {
             fitMode: mode,
             thermalPreset: preset,
             marginMm: margin,
-            targetWidth: CONFIG.TARGET_WIDTH,
-            targetHeight: CONFIG.TARGET_HEIGHT
+            targetWidth: targetPreset.widthPx,
+            targetHeight: targetPreset.heightPx
           }
         )
       );
     },
     []
-  );
-
-  const drawCroppedOutput = useCallback(
-    (
-      source,
-      sx,
-      sy,
-      sw,
-      sh,
-      queueItemId,
-      seq,
-      labelId = null,
-      savedRotationDeg = 0,
-      mode = fitModeRef.current,
-      preset = thermalPresetRef.current,
-      margin = marginMmRef.current
-    ) => {
-      const canvas = processedCanvasRef.current;
-      if (!canvas) return false;
-
-      const cropSpec = { source, sx, sy, sw, sh, queueItemId };
-      activeCropRef.current = cropSpec;
-
-      const layout = renderCroppedLabelToCanvas(canvas, cropSpec, {
-        rotationDeg: savedRotationDeg,
-        fitMode: mode,
-        thermalPreset: preset,
-        marginMm: margin,
-        targetWidth: CONFIG.TARGET_WIDTH,
-        targetHeight: CONFIG.TARGET_HEIGHT
-      });
-      if (!layout) return false;
-
-      publishCanvasBlob(
-        canvas,
-        seq,
-        () => {
-          if (activeQueueIdRef.current !== queueItemId) return;
-          const wasProcessing = statusRef.current === 'processing';
-          setErrorMessage(null);
-          setStatus('success');
-          if (wasProcessing) {
-            const activeItem = queueRef.current.find((q) => q.id === queueItemId);
-            const count = activeItem?.detections?.length || 1;
-            if (count === 1) {
-              announce('1 shipping label found. Ready to print or download.');
-            } else if (count > 1) {
-              announce(
-                `${count} shipping labels found. Showing Label #1. Ready to print or download.`
-              );
-            }
-          }
-        },
-        labelId
-          ? {
-              queueItemId,
-              labelId,
-              rotationDeg: savedRotationDeg,
-              fitMode: mode,
-              thermalPreset: preset,
-              marginMm: margin
-            }
-          : null
-      );
-      return true;
-    },
-    [publishCanvasBlob, announce]
   );
 
   const renderFullResPdfPage = useCallback(
@@ -1026,6 +1023,255 @@ function App() {
     []
   );
 
+  const resolveCropSpecForDetection = useCallback(
+    async (
+      detection,
+      isStale,
+      queueItemId = detection?.queueItemId || activeQueueIdRef.current
+    ) => {
+      if (!detection || !queueItemId) return null;
+      const bucket = queueResourcesRef.current.get(queueItemId);
+      if (!bucket) return null;
+      const { boundingBox, pageIndex = 0, pageWidth, pageHeight, sourceType } =
+        detection;
+      if (sourceType === 'pdf' && bucket.pdfDoc) {
+        const fullCanvas = await renderFullResPdfPage(
+          pageIndex,
+          isStale,
+          queueItemId
+        );
+        if (!fullCanvas || isStale()) return null;
+        const [sx, sy, sw, sh] = mapBoundingBoxToFullRes(
+          boundingBox,
+          pageWidth || fullCanvas.width,
+          pageHeight || fullCanvas.height,
+          fullCanvas.width,
+          fullCanvas.height
+        );
+        return { source: fullCanvas, sx, sy, sw, sh };
+      }
+      if (bucket.sourceImage) {
+        const img = bucket.sourceImage;
+        const fullWidth = img.naturalWidth || img.width;
+        const fullHeight = img.naturalHeight || img.height;
+        const [sx, sy, sw, sh] = mapBoundingBoxToFullRes(
+          boundingBox,
+          pageWidth || fullWidth,
+          pageHeight || fullHeight,
+          fullWidth,
+          fullHeight
+        );
+        return { source: img, sx, sy, sw, sh };
+      }
+      return null;
+    },
+    [renderFullResPdfPage]
+  );
+
+  const composeSheetDetectionsToCanvas = useCallback(
+    async (targetCanvas, preset, sheetDetections, showGuides, isStale) => {
+      const ctx = initPresetSheetCanvas(targetCanvas, preset);
+      if (!ctx) return false;
+
+      for (let slotIdx = 0; slotIdx < sheetDetections.length; slotIdx += 1) {
+        if (isStale()) return false;
+        const cand = sheetDetections[slotIdx];
+        if (!cand) continue;
+        const candQueueId = cand.queueItemId || activeQueueIdRef.current;
+        const cropSpec = await resolveCropSpecForDetection(
+          cand,
+          isStale,
+          candQueueId
+        );
+        if (!cropSpec || isStale()) return false;
+        const queueItem = queueRef.current.find((q) => q.id === candQueueId);
+        const savedRot =
+          cand.id === activeLabelIdRef.current
+            ? rotationDegRef.current
+            : queueItem?.labelStateById?.[cand.id]?.rotationDeg ??
+              labelStateByIdRef.current[cand.id]?.rotationDeg ??
+              defaultRotationDegRef.current;
+        drawLabelInSheetSlot(ctx, preset, slotIdx, cropSpec, savedRot);
+      }
+
+      if (showGuides) {
+        drawSheetCutGuides(ctx, preset);
+      }
+      return true;
+    },
+    [resolveCropSpecForDetection]
+  );
+
+  const drawCroppedOutput = useCallback(
+    (
+      source,
+      sx,
+      sy,
+      sw,
+      sh,
+      queueItemId,
+      seq,
+      labelId = null,
+      savedRotationDeg = 0,
+      mode = fitModeRef.current,
+      preset = thermalPresetRef.current,
+      margin = marginMmRef.current
+    ) => {
+      const canvas = processedCanvasRef.current;
+      if (!canvas) return false;
+
+      const cropSpec = { source, sx, sy, sw, sh, queueItemId };
+      activeCropRef.current = cropSpec;
+
+      const currentPreset = getPresetById(presetIdRef.current);
+      const isSheet = isSheetPreset(currentPreset);
+      const onRenderReady = () => {
+        if (activeQueueIdRef.current !== queueItemId) return;
+        const wasProcessing = statusRef.current === 'processing';
+        setErrorMessage(null);
+        setStatus('success');
+        if (wasProcessing) {
+          const activeItem = queueRef.current.find((q) => q.id === queueItemId);
+          const count = activeItem?.detections?.length || 1;
+          if (count === 1) {
+            announce('1 shipping label found. Ready to print or download.');
+          } else if (count > 1) {
+            announce(
+              `${count} shipping labels found. Showing Label #1. Ready to print or download.`
+            );
+          }
+        }
+      };
+
+      if (
+        isSheet &&
+        sheetPlacementRef.current === 'auto' &&
+        allDetectionsRef.current.length > 1
+      ) {
+        const sheets = packDetectionsIntoSheets(
+          allDetectionsRef.current,
+          currentPreset.slots
+        );
+        const sheetIdx = Math.min(
+          Math.max(0, sheets.length - 1),
+          Math.floor(detectionIndexRef.current / currentPreset.slots)
+        );
+        const chunk = sheets[sheetIdx] || [];
+        const isStale = () =>
+          activeQueueIdRef.current !== queueItemId ||
+          processedImageSeqRef.current !== seq ||
+          !isMountedRef.current;
+
+        composeSheetDetectionsToCanvas(
+          canvas,
+          currentPreset,
+          chunk,
+          showCutGuidesRef.current,
+          isStale
+        )
+          .then((ok) => {
+            if (!ok || isStale()) return;
+            publishCanvasBlob(canvas, seq, onRenderReady, null);
+          })
+          .catch(() => {});
+        return true;
+      }
+
+      const layout = isSheet
+        ? renderPresetToCanvas(
+            canvas,
+            currentPreset,
+            [
+              {
+                slotIndex: selectedSlotRef.current,
+                cropSpec,
+                rotationDeg: savedRotationDeg
+              }
+            ],
+            { showCutGuides: showCutGuidesRef.current }
+          )
+        : renderCroppedLabelToCanvas(canvas, cropSpec, {
+            rotationDeg: savedRotationDeg,
+            fitMode: mode,
+            thermalPreset: preset,
+            marginMm: margin,
+            targetWidth: currentPreset.widthPx,
+            targetHeight: currentPreset.heightPx
+          });
+      if (!layout) return false;
+
+      publishCanvasBlob(
+        canvas,
+        seq,
+        onRenderReady,
+        !isSheet && labelId && queueItemId
+          ? {
+              queueItemId,
+              labelId,
+              rotationDeg: savedRotationDeg,
+              fitMode: mode,
+              thermalPreset: preset,
+              marginMm: margin,
+              presetId: currentPreset.id
+            }
+          : null
+      );
+      return true;
+    },
+    [publishCanvasBlob, announce, composeSheetDetectionsToCanvas]
+  );
+
+  const renderDetectionToOffscreenCanvas = useCallback(
+    async (
+      detection,
+      savedRotationDeg,
+      isStale,
+      queueItemId = detection?.queueItemId || activeQueueIdRef.current
+    ) => {
+      if (!detection || !queueItemId) return null;
+      const normalizedRot = normalizeRotationDeg(savedRotationDeg);
+      const activeFitMode = fitModeRef.current;
+      const activeThermal = thermalPresetRef.current;
+      const activeMargin = marginMmRef.current;
+      const currentPreset = getPresetById(presetIdRef.current);
+      const tempCanvas = document.createElement('canvas');
+      try {
+        const cropSpec = await resolveCropSpecForDetection(
+          detection,
+          isStale,
+          queueItemId
+        );
+        if (!cropSpec || isStale()) {
+          clearCanvas(tempCanvas);
+          return null;
+        }
+        const drawn = drawCroppedToCanvas(
+          tempCanvas,
+          cropSpec.source,
+          cropSpec.sx,
+          cropSpec.sy,
+          cropSpec.sw,
+          cropSpec.sh,
+          normalizedRot,
+          activeFitMode,
+          activeThermal,
+          activeMargin,
+          currentPreset
+        );
+
+        if (!drawn || isStale()) {
+          clearCanvas(tempCanvas);
+          return null;
+        }
+        return { canvas: tempCanvas, clearAfterEmbed: true };
+      } catch (err) {
+        clearCanvas(tempCanvas);
+        throw err;
+      }
+    },
+    [resolveCropSpecForDetection, drawCroppedToCanvas]
+  );
+
   const renderDetectionBlobUrl = useCallback(
     async (
       detection,
@@ -1041,74 +1287,43 @@ function App() {
       const activeFitMode = fitModeRef.current;
       const activeThermal = thermalPresetRef.current;
       const activeMargin = marginMmRef.current;
-      const cached = detection.id
-        ? bucket.croppedCache.get(detection.id)
-        : null;
+      const currentPreset = getPresetById(presetIdRef.current);
+      const cached =
+        !isSheetPreset(currentPreset) && detection.id
+          ? bucket.croppedCache.get(detection.id)
+          : null;
       if (
         cached &&
         cached.rotationDeg === normalizedRot &&
         cached.fitMode === activeFitMode &&
         cached.thermalPreset === activeThermal &&
-        cached.marginMm === activeMargin
+        cached.marginMm === activeMargin &&
+        cached.presetId === currentPreset.id
       ) {
         return cached.url;
       }
 
-      const { boundingBox, pageIndex = 0, pageWidth, pageHeight, sourceType } =
-        detection;
       const tempCanvas = document.createElement('canvas');
       try {
-        let drawn = false;
-        if (sourceType === 'pdf' && bucket.pdfDoc) {
-          const fullCanvas = await renderFullResPdfPage(
-            pageIndex,
-            isStale,
-            queueItemId
-          );
-          if (!fullCanvas || isStale()) return null;
-          const [sx, sy, sw, sh] = mapBoundingBoxToFullRes(
-            boundingBox,
-            pageWidth || fullCanvas.width,
-            pageHeight || fullCanvas.height,
-            fullCanvas.width,
-            fullCanvas.height
-          );
-          drawn = drawCroppedToCanvas(
-            tempCanvas,
-            fullCanvas,
-            sx,
-            sy,
-            sw,
-            sh,
-            normalizedRot,
-            activeFitMode,
-            activeThermal,
-            activeMargin
-          );
-        } else if (bucket.sourceImage) {
-          const img = bucket.sourceImage;
-          const fullWidth = img.naturalWidth || img.width;
-          const fullHeight = img.naturalHeight || img.height;
-          const [sx, sy, sw, sh] = mapBoundingBoxToFullRes(
-            boundingBox,
-            pageWidth || fullWidth,
-            pageHeight || fullHeight,
-            fullWidth,
-            fullHeight
-          );
-          drawn = drawCroppedToCanvas(
-            tempCanvas,
-            img,
-            sx,
-            sy,
-            sw,
-            sh,
-            normalizedRot,
-            activeFitMode,
-            activeThermal,
-            activeMargin
-          );
-        }
+        const cropSpec = await resolveCropSpecForDetection(
+          detection,
+          isStale,
+          queueItemId
+        );
+        if (!cropSpec || isStale()) return null;
+        const drawn = drawCroppedToCanvas(
+          tempCanvas,
+          cropSpec.source,
+          cropSpec.sx,
+          cropSpec.sy,
+          cropSpec.sw,
+          cropSpec.sh,
+          normalizedRot,
+          activeFitMode,
+          activeThermal,
+          activeMargin,
+          currentPreset
+        );
 
         if (!drawn || isStale()) return null;
         const url = await canvasToObjectUrl(tempCanvas, 'image/png');
@@ -1116,7 +1331,7 @@ function App() {
           URL.revokeObjectURL(url);
           return null;
         }
-        if (detection.id) {
+        if (!isSheetPreset(currentPreset) && detection.id) {
           setCachedCropUrl(
             queueItemId,
             detection.id,
@@ -1124,7 +1339,8 @@ function App() {
             normalizedRot,
             activeFitMode,
             activeThermal,
-            activeMargin
+            activeMargin,
+            currentPreset.id
           );
         }
         return url;
@@ -1133,7 +1349,36 @@ function App() {
         tempCanvas.height = 0;
       }
     },
-    [renderFullResPdfPage, drawCroppedToCanvas, setCachedCropUrl]
+    [resolveCropSpecForDetection, drawCroppedToCanvas, setCachedCropUrl]
+  );
+
+  const renderSheetBlobUrl = useCallback(
+    async (sheetDetections, preset, showGuides, isStale) => {
+      if (!Array.isArray(sheetDetections) || sheetDetections.length === 0) {
+        return null;
+      }
+      const tempCanvas = document.createElement('canvas');
+      try {
+        const drawn = await composeSheetDetectionsToCanvas(
+          tempCanvas,
+          preset,
+          sheetDetections,
+          showGuides,
+          isStale
+        );
+        if (!drawn || isStale()) return null;
+        const url = await canvasToObjectUrl(tempCanvas, 'image/png');
+        if (isStale()) {
+          URL.revokeObjectURL(url);
+          return null;
+        }
+        return url;
+      } finally {
+        tempCanvas.width = 0;
+        tempCanvas.height = 0;
+      }
+    },
+    [composeSheetDetectionsToCanvas]
   );
 
   const applyCrop = useCallback(
@@ -1166,20 +1411,24 @@ function App() {
             defaultRotationDegRef.current;
 
       activeLabelIdRef.current = detection.id || null;
+      detectionIndexRef.current = index;
       setDetectionIndex(index);
       updateQueueItem(targetQueueId, { activeCandidateIndex: index });
       rotationDegRef.current = savedRotation;
       setRotationDeg(savedRotation);
 
-      const cached = detection.id
-        ? bucket.croppedCache.get(detection.id)
-        : null;
+      const currentPreset = getPresetById(presetIdRef.current);
+      const cached =
+        !isSheetPreset(currentPreset) && detection.id
+          ? bucket.croppedCache.get(detection.id)
+          : null;
       if (
         cached &&
         cached.rotationDeg === savedRotation &&
         cached.fitMode === fitModeRef.current &&
         cached.thermalPreset === thermalPresetRef.current &&
-        cached.marginMm === marginMmRef.current
+        cached.marginMm === marginMmRef.current &&
+        cached.presetId === currentPreset.id
       ) {
         releaseProcessedImageUrl(cached.url);
         setProcessedImage(cached.url);
@@ -1258,7 +1507,10 @@ function App() {
         setErrorMessage({
           title: 'Unable to render cropped label',
           detail:
-            'The source page image could not be decoded. Please try uploading the file again.'
+            'The source page image could not be decoded. Please try uploading the file again.',
+          category: ERROR_CATEGORIES.DECODE_FAILURE,
+          fileType: lastFileTypeRef.current,
+          pageCount: pdfTotalPagesRef.current || null
         });
         setStatus('error');
       }
@@ -1281,6 +1533,8 @@ function App() {
         setOriginalImage(null);
         setProcessedImage(null);
         releaseProcessedImageUrl(null);
+        allDetectionsRef.current = [];
+        detectionIndexRef.current = 0;
         setAllDetections([]);
         setDetectionIndex(0);
         rotationDegRef.current = 0;
@@ -1312,6 +1566,8 @@ function App() {
           item.activeCandidateIndex < sorted.length
             ? item.activeCandidateIndex
             : 0;
+        allDetectionsRef.current = sorted;
+        detectionIndexRef.current = targetIdx;
         setAllDetections(sorted);
         setErrorMessage(null);
         setStatus('success');
@@ -1320,6 +1576,8 @@ function App() {
       }
 
       if (item.status === QUEUE_STATUS.ERROR) {
+        allDetectionsRef.current = [];
+        detectionIndexRef.current = 0;
         setAllDetections([]);
         setDetectionIndex(0);
         setProcessedImage(null);
@@ -1332,6 +1590,8 @@ function App() {
       }
 
       // QUEUED or SCANNING
+      allDetectionsRef.current = [];
+      detectionIndexRef.current = 0;
       setAllDetections([]);
       setDetectionIndex(0);
       setProcessedImage(null);
@@ -1397,7 +1657,7 @@ function App() {
   );
 
   useEffect(() => {
-    document.title = 'Crop This Label — 4×6 Thermal Label Cropper';
+    document.title = DEFAULT_DOCUMENT_TITLE;
     startModelInitialization({ force: true });
 
     return () => {
@@ -1442,7 +1702,9 @@ function App() {
     releaseProcessedImageUrl(null);
     setOriginalImage(null);
     setProcessedImage(null);
+    allDetectionsRef.current = [];
     setAllDetections([]);
+    detectionIndexRef.current = 0;
     setDetectionIndex(0);
     candidateOptionRefs.current = [];
     rotationDegRef.current = defaultRotationDegRef.current;
@@ -1455,8 +1717,14 @@ function App() {
     setScannedPageCount(0);
     setIsScanningMore(false);
     setIsBatchExporting(false);
+    setIsPdfExporting(false);
+    selectedSlotRef.current = 0;
+    setSelectedSlot(0);
+    sheetPlacementRef.current = 'single';
+    setSheetPlacement('single');
     setScanningProgress({ current: 0, total: 0 });
     setErrorMessage(null);
+    setPrintNotice(null);
     setSourcePageCount(0);
     setCropModalOpen(false);
     rejectPendingWorkerRequests();
@@ -2130,6 +2398,8 @@ function App() {
         return;
       }
 
+      lastFileTypeRef.current = classifyFileFormat(files[0]);
+
       const { nextQueue, addedEntries, overflowCount } = enqueueFiles(
         queueRef.current,
         files,
@@ -2391,46 +2661,102 @@ function App() {
 
   const rerenderActiveCrop = useCallback(
     (
-      nextRotation,
+      nextRotation = rotationDegRef.current,
       nextFitMode = fitModeRef.current,
       nextThermalPreset = thermalPresetRef.current,
-      nextMarginMm = marginMmRef.current
+      nextMarginMm = marginMmRef.current,
+      nextPresetId = presetIdRef.current,
+      nextSlot = selectedSlotRef.current,
+      nextPlacement = sheetPlacementRef.current,
+      nextShowCutGuides = showCutGuidesRef.current
     ) => {
       const activeCrop = activeCropRef.current;
       const canvas = processedCanvasRef.current;
       if (!activeCrop || !canvas) return false;
 
-      const layout = renderCroppedLabelToCanvas(canvas, activeCrop, {
-        rotationDeg: nextRotation,
-        fitMode: nextFitMode,
-        thermalPreset: nextThermalPreset,
-        marginMm: nextMarginMm,
-        targetWidth: CONFIG.TARGET_WIDTH,
-        targetHeight: CONFIG.TARGET_HEIGHT
-      });
+      const targetPreset = getPresetById(nextPresetId);
+      const isSheet = isSheetPreset(targetPreset);
+      const seq = ++processedImageSeqRef.current;
+      const runId = activeRunIdRef.current;
+
+      if (
+        isSheet &&
+        nextPlacement === 'auto' &&
+        allDetectionsRef.current.length > 1
+      ) {
+        const sheets = packDetectionsIntoSheets(
+          allDetectionsRef.current,
+          targetPreset.slots
+        );
+        const sheetIdx = Math.min(
+          Math.max(0, sheets.length - 1),
+          Math.floor(detectionIndexRef.current / targetPreset.slots)
+        );
+        const chunk = sheets[sheetIdx] || [];
+        const isStale = () =>
+          activeRunIdRef.current !== runId ||
+          processedImageSeqRef.current !== seq ||
+          !isMountedRef.current;
+
+        composeSheetDetectionsToCanvas(
+          canvas,
+          targetPreset,
+          chunk,
+          nextShowCutGuides,
+          isStale
+        )
+          .then((ok) => {
+            if (!ok || isStale()) return;
+            publishCanvasBlob(canvas, seq, null, null);
+          })
+          .catch(() => {});
+        return true;
+      }
+
+      const layout = isSheet
+        ? renderPresetToCanvas(
+            canvas,
+            targetPreset,
+            [
+              {
+                slotIndex: nextSlot,
+                cropSpec: activeCrop,
+                rotationDeg: nextRotation
+              }
+            ],
+            { showCutGuides: nextShowCutGuides }
+          )
+        : renderCroppedLabelToCanvas(canvas, activeCrop, {
+            rotationDeg: nextRotation,
+            fitMode: nextFitMode,
+            thermalPreset: nextThermalPreset,
+            marginMm: nextMarginMm,
+            targetWidth: targetPreset.widthPx,
+            targetHeight: targetPreset.heightPx
+          });
       if (!layout) return false;
 
-      const seq = ++processedImageSeqRef.current;
       const activeId = activeLabelIdRef.current;
       const queueItemId = activeQueueIdRef.current;
       publishCanvasBlob(
         canvas,
         seq,
         null,
-        activeId && queueItemId
+        !isSheet && activeId && queueItemId
           ? {
               queueItemId,
               labelId: activeId,
               rotationDeg: nextRotation,
               fitMode: nextFitMode,
               thermalPreset: nextThermalPreset,
-              marginMm: nextMarginMm
+              marginMm: nextMarginMm,
+              presetId: targetPreset.id
             }
           : null
       );
       return true;
     },
-    [publishCanvasBlob]
+    [publishCanvasBlob, composeSheetDetectionsToCanvas]
   );
 
   const handleRotate = (angle = 90) => {
@@ -2474,7 +2800,12 @@ function App() {
   };
 
   const handleFitModeChange = (nextMode) => {
-    if (nextMode === fitModeRef.current) return;
+    if (
+      nextMode === fitModeRef.current ||
+      isSheetPreset(getPresetById(presetIdRef.current))
+    ) {
+      return;
+    }
     fitModeRef.current = nextMode;
     setFitMode(nextMode);
     writePrintPreferences({
@@ -2491,10 +2822,11 @@ function App() {
       );
     }
 
+    const currentPreset = getPresetById(presetIdRef.current);
     announce(
       nextMode === FIT_MODES.FIT
-        ? 'Fit Ratio enabled. Aspect ratio locked for 4 by 6 thermal printing.'
-        : 'Fill 4 by 6 enabled. Label scaled edge to edge.'
+        ? `Fit Ratio enabled. Aspect ratio locked for ${currentPreset.fullName} printing.`
+        : `Fill ${currentPreset.shortLabel} enabled. Label scaled edge to edge.`
     );
   };
 
@@ -2543,6 +2875,132 @@ function App() {
     announce(`Quiet-zone margin set to ${nextMargin} millimeters.`);
   };
 
+  const handlePresetSelect = (nextPresetId) => {
+    const nextPreset = getPresetById(nextPresetId);
+    if (!nextPreset || nextPreset.id === presetIdRef.current) return;
+
+    const prevPreset = getPresetById(presetIdRef.current);
+    const nextIsSheet = isSheetPreset(nextPreset);
+    const prevIsSheet = isSheetPreset(prevPreset);
+
+    presetIdRef.current = nextPreset.id;
+    setPresetId(nextPreset.id);
+
+    if (nextIsSheet) {
+      lastSheetPresetRef.current = nextPreset.id;
+    } else {
+      lastThermalPresetRef.current = nextPreset.id;
+    }
+
+    const clampedSlot = Math.max(
+      0,
+      Math.min(selectedSlotRef.current, nextPreset.slots - 1)
+    );
+    selectedSlotRef.current = clampedSlot;
+    setSelectedSlot(clampedSlot);
+
+    let nextPlacement = sheetPlacementRef.current;
+    if (nextIsSheet && !prevIsSheet) {
+      nextPlacement = allDetectionsRef.current.length > 1 ? 'auto' : 'single';
+      sheetPlacementRef.current = nextPlacement;
+      setSheetPlacement(nextPlacement);
+    } else if (!nextIsSheet) {
+      nextPlacement = 'single';
+      sheetPlacementRef.current = 'single';
+      setSheetPlacement('single');
+    }
+
+    if (activeCropRef.current) {
+      rerenderActiveCrop(
+        rotationDegRef.current,
+        fitModeRef.current,
+        thermalPresetRef.current,
+        marginMmRef.current,
+        nextPreset.id,
+        clampedSlot,
+        nextPlacement,
+        showCutGuidesRef.current
+      );
+    }
+
+    announce(`Output preset set to ${nextPreset.fullName}.`);
+  };
+
+  const handleModeChange = (nextGroup) => {
+    if (nextGroup === activePreset.group) return;
+    const targetId =
+      nextGroup === PRESET_GROUPS.SHEET
+        ? lastSheetPresetRef.current
+        : lastThermalPresetRef.current;
+    handlePresetSelect(targetId);
+  };
+
+  const handleSlotSelect = (slotIdx) => {
+    const currentPreset = getPresetById(presetIdRef.current);
+    if (!isSheetPreset(currentPreset)) return;
+    const clamped = Math.max(0, Math.min(currentPreset.slots - 1, slotIdx));
+    sheetPlacementRef.current = 'single';
+    setSheetPlacement('single');
+    selectedSlotRef.current = clamped;
+    setSelectedSlot(clamped);
+    if (activeCropRef.current) {
+      rerenderActiveCrop(
+        rotationDegRef.current,
+        fitModeRef.current,
+        thermalPresetRef.current,
+        marginMmRef.current,
+        currentPreset.id,
+        clamped,
+        'single',
+        showCutGuidesRef.current
+      );
+    }
+    announce(
+      `Placed label in ${currentPreset.slotAriaLabels?.[clamped] || `Slot ${clamped + 1}`}.`
+    );
+  };
+
+  const handleAutoPackSelect = () => {
+    const currentPreset = getPresetById(presetIdRef.current);
+    if (!isSheetPreset(currentPreset) || allDetectionsRef.current.length <= 1) {
+      return;
+    }
+    sheetPlacementRef.current = 'auto';
+    setSheetPlacement('auto');
+    if (activeCropRef.current) {
+      rerenderActiveCrop(
+        rotationDegRef.current,
+        fitModeRef.current,
+        thermalPresetRef.current,
+        marginMmRef.current,
+        currentPreset.id,
+        selectedSlotRef.current,
+        'auto',
+        showCutGuidesRef.current
+      );
+    }
+    announce(`Auto-packed detected labels onto ${currentPreset.label} sheet.`);
+  };
+
+  const handleToggleCutGuides = () => {
+    const next = !showCutGuidesRef.current;
+    showCutGuidesRef.current = next;
+    setShowCutGuides(next);
+    if (activeCropRef.current && isSheetPreset(getPresetById(presetIdRef.current))) {
+      rerenderActiveCrop(
+        rotationDegRef.current,
+        fitModeRef.current,
+        thermalPresetRef.current,
+        marginMmRef.current,
+        presetIdRef.current,
+        selectedSlotRef.current,
+        sheetPlacementRef.current,
+        next
+      );
+    }
+    announce(next ? 'Cut guides shown on sheet.' : 'Cut guides hidden.');
+  };
+
   const handleSortModeChange = (nextMode) => {
     if (nextMode === sortMode) return;
     sortModeRef.current = nextMode;
@@ -2565,8 +3023,17 @@ function App() {
         activeCandidateIndex: nextIdx
       });
     }
+    allDetectionsRef.current = reordered;
+    detectionIndexRef.current = nextIdx;
     setAllDetections(reordered);
     setDetectionIndex(nextIdx);
+    if (
+      activeCropRef.current &&
+      isSheetPreset(getPresetById(presetIdRef.current)) &&
+      sheetPlacementRef.current === 'auto'
+    ) {
+      rerenderActiveCrop();
+    }
     announce(
       nextMode === 'page'
         ? 'Sorted labels in ascending page order.'
@@ -2608,6 +3075,10 @@ function App() {
     isMountedRef.current = true;
     const handleAfterPrint = () => {
       document.documentElement.removeAttribute(PRINT_ACTIVE_ATTR);
+      if (savedDocumentTitleRef.current !== null) {
+        document.title = savedDocumentTitleRef.current;
+        savedDocumentTitleRef.current = null;
+      }
       setBatchPrintImages(null);
       batchPrintImageRefs.current = [];
       releaseAllPrintPins();
@@ -2617,6 +3088,10 @@ function App() {
       isMountedRef.current = false;
       window.removeEventListener('afterprint', handleAfterPrint);
       document.documentElement.removeAttribute(PRINT_ACTIVE_ATTR);
+      if (savedDocumentTitleRef.current !== null) {
+        document.title = savedDocumentTitleRef.current;
+        savedDocumentTitleRef.current = null;
+      }
       releaseAllPrintPins();
     };
   }, [releaseAllPrintPins]);
@@ -2626,8 +3101,10 @@ function App() {
       return;
     }
 
+    const currentPreset = getPresetById(presetIdRef.current);
     const printUrl = processedImage;
     isPreparingPrintRef.current = true;
+    setPrintNotice(null);
     setBatchPrintImages(null);
     batchPrintImageRefs.current = [];
     pinPrintUrl(printUrl);
@@ -2640,6 +3117,12 @@ function App() {
         processedImageUrlRef.current !== printUrl
       ) {
         releasePrintUrl(printUrl);
+        if (isMountedRef.current && processedImageUrlRef.current === printUrl) {
+          const msg =
+            'Could not prepare the label for printing. Check Print Setup or download the 4×6 PNG instead.';
+          setPrintNotice(msg);
+          announce(msg);
+        }
         return;
       }
 
@@ -2647,13 +3130,26 @@ function App() {
         updateLabelState(activeLabelIdRef.current, { printed: true });
       }
 
+      syncDynamicPrintStyle(currentPreset);
+      if (savedDocumentTitleRef.current === null) {
+        savedDocumentTitleRef.current = document.title;
+      }
+      document.title = `Crop This Label — ${currentPreset.printTitle}`;
       document.documentElement.setAttribute(PRINT_ACTIVE_ATTR, 'true');
       isPreparingPrintRef.current = false;
       window.print();
       triggerExportToast('print', 1);
     } catch {
       document.documentElement.removeAttribute(PRINT_ACTIVE_ATTR);
+      if (savedDocumentTitleRef.current !== null) {
+        document.title = savedDocumentTitleRef.current;
+        savedDocumentTitleRef.current = null;
+      }
       releasePrintUrl(printUrl);
+      const msg =
+        'Your browser blocked or cancelled the print dialog. Allow popups/printing for this site, open Print Setup, or download the 4×6 PNG.';
+      setPrintNotice(msg);
+      announce(msg);
     } finally {
       isPreparingPrintRef.current = false;
     }
@@ -2669,41 +3165,93 @@ function App() {
       return;
     }
 
+    const currentPreset = getPresetById(presetIdRef.current);
+    const isSheet = isSheetPreset(currentPreset);
     const runId = activeRunIdRef.current;
     const isStale = () =>
       activeRunIdRef.current !== runId || !isMountedRef.current;
 
     isPreparingPrintRef.current = true;
+    setPrintNotice(null);
     setIsBatchExporting(true);
     const pinnedUrls = [];
 
     try {
       const renderedEntries = [];
-      for (let i = 0; i < readyEntries.length; i++) {
-        if (isStale()) {
-          pinnedUrls.forEach(releasePrintUrl);
-          return;
-        }
-        const { queueItem, detection: cand } = readyEntries[i];
-        const savedRot =
-          queueItem.labelStateById?.[cand.id]?.rotationDeg ??
-          defaultRotationDegRef.current;
-        const url = await renderDetectionBlobUrl(
-          cand,
-          savedRot,
-          isStale,
-          queueItem.id
+      const printedEntries = [];
+
+      if (isSheet) {
+        const sheetSourceDetections = readyEntries.map(({ queueItem, detection }) => ({
+          ...detection,
+          queueItemId: queueItem.id
+        }));
+        const sheets = packDetectionsIntoSheets(
+          sheetSourceDetections,
+          currentPreset.slots
         );
-        if (url) {
-          pinPrintUrl(url);
-          pinnedUrls.push(url);
-          renderedEntries.push({
-            id: cand.id || `${queueItem.id}-${cand.pageNum || 1}-${i}`,
-            src: url,
-            alt: `4x6 Thermal Label #${i + 1} (${queueItem.name}, Page ${cand.pageNum || 1})`,
-            candId: cand.id,
-            queueItemId: queueItem.id
-          });
+        for (let sIdx = 0; sIdx < sheets.length; sIdx += 1) {
+          if (isStale()) {
+            pinnedUrls.forEach(releasePrintUrl);
+            return;
+          }
+          const chunk = sheets[sIdx];
+          const url = await renderSheetBlobUrl(
+            chunk,
+            currentPreset,
+            showCutGuidesRef.current,
+            isStale
+          );
+          if (url) {
+            pinPrintUrl(url);
+            pinnedUrls.push(url);
+            renderedEntries.push({
+              id: `sheet-${currentPreset.id}-${sIdx + 1}`,
+              src: url,
+              alt: `${currentPreset.printTitle} #${sIdx + 1}`
+            });
+            for (const cand of chunk) {
+              if (cand?.id) {
+                printedEntries.push({
+                  labelId: cand.id,
+                  queueItemId: cand.queueItemId
+                });
+              }
+            }
+          }
+        }
+      } else {
+        for (let i = 0; i < readyEntries.length; i++) {
+          if (isStale()) {
+            pinnedUrls.forEach(releasePrintUrl);
+            return;
+          }
+          const { queueItem, detection: cand } = readyEntries[i];
+          const savedRot =
+            queueItem.labelStateById?.[cand.id]?.rotationDeg ??
+            defaultRotationDegRef.current;
+          const url = await renderDetectionBlobUrl(
+            cand,
+            savedRot,
+            isStale,
+            queueItem.id
+          );
+          if (url) {
+            pinPrintUrl(url);
+            pinnedUrls.push(url);
+            renderedEntries.push({
+              id: cand.id || `${queueItem.id}-${cand.pageNum || 1}-${i}`,
+              src: url,
+              alt: `${currentPreset.printTitle} #${i + 1} (${queueItem.name}, Page ${cand.pageNum || 1})`,
+              candId: cand.id,
+              queueItemId: queueItem.id
+            });
+            if (cand?.id) {
+              printedEntries.push({
+                labelId: cand.id,
+                queueItemId: queueItem.id
+              });
+            }
+          }
         }
       }
 
@@ -2735,22 +3283,34 @@ function App() {
         return;
       }
 
-      markLabelsState(
-        renderedEntries
-          .filter(({ candId }) => Boolean(candId))
-          .map(({ candId, queueItemId }) => ({ labelId: candId, queueItemId })),
-        { printed: true }
+      markLabelsState(printedEntries, { printed: true });
+      announce(
+        isSheet
+          ? `Prepared ${renderedEntries.length} ${currentPreset.label} sheets for printing.`
+          : `Prepared ${renderedEntries.length} labels for printing.`
       );
-      announce(`Prepared ${renderedEntries.length} labels for printing.`);
 
+      syncDynamicPrintStyle(currentPreset);
+      if (savedDocumentTitleRef.current === null) {
+        savedDocumentTitleRef.current = document.title;
+      }
+      document.title = `Crop This Label — ${currentPreset.printTitle}`;
       document.documentElement.setAttribute(PRINT_ACTIVE_ATTR, 'true');
       isPreparingPrintRef.current = false;
       window.print();
       triggerExportToast('print', renderedEntries.length);
     } catch {
       document.documentElement.removeAttribute(PRINT_ACTIVE_ATTR);
+      if (savedDocumentTitleRef.current !== null) {
+        document.title = savedDocumentTitleRef.current;
+        savedDocumentTitleRef.current = null;
+      }
       setBatchPrintImages(null);
       pinnedUrls.forEach(releasePrintUrl);
+      const msg =
+        'Your browser blocked or cancelled the batch print dialog. Allow popups/printing for this site, open Print Setup, or download the 4×6 PNGs.';
+      setPrintNotice(msg);
+      announce(msg);
     } finally {
       isPreparingPrintRef.current = false;
       setIsBatchExporting(false);
@@ -2758,12 +3318,16 @@ function App() {
   };
 
   const handleDownloadSingle = () => {
-    if (status !== 'success' || !processedImage) return;
-    const filename = buildLabelFilename(
-      sourceFileName,
-      activeCand?.pageNum || 1,
-      activeDetectionIndex + 1
-    );
+    if (
+      status !== 'success' ||
+      !processedImage ||
+      isPdfExporting ||
+      isBatchExporting
+    ) {
+      return;
+    }
+    const currentPreset = getPresetById(presetIdRef.current);
+    const filename = buildPresetExportFilename(currentPreset, Date.now());
     const link = document.createElement('a');
     link.href = processedImage;
     link.download = filename;
@@ -2776,11 +3340,12 @@ function App() {
 
   const handleDownloadAll = async () => {
     const readyEntries = collectReadyLabels(queueRef.current);
-    if (readyEntries.length === 0 || isBatchExporting) {
+    if (readyEntries.length === 0 || isBatchExporting || isPdfExporting) {
       return;
     }
     const runId = activeRunIdRef.current;
-    const isStale = () => activeRunIdRef.current !== runId;
+    const isStale = () =>
+      activeRunIdRef.current !== runId || !isMountedRef.current;
     setIsBatchExporting(true);
     try {
       const downloadedEntries = [];
@@ -2821,7 +3386,123 @@ function App() {
         triggerExportToast('download', downloadedEntries.length);
       }
     } finally {
-      setIsBatchExporting(false);
+      if (isMountedRef.current) {
+        setIsBatchExporting(false);
+      }
+    }
+  };
+
+  const handleDownloadSinglePdf = async () => {
+    if (
+      status !== 'success' ||
+      !processedImage ||
+      !processedCanvasRef.current ||
+      isPdfExporting ||
+      isBatchExporting
+    ) {
+      return;
+    }
+    const runId = activeRunIdRef.current;
+    const isStale = () =>
+      activeRunIdRef.current !== runId || !isMountedRef.current;
+    setIsPdfExporting(true);
+    try {
+      const pdfBytes = await create4x6PdfFromSources([
+        processedCanvasRef.current
+      ]);
+      if (isStale()) return;
+      const filename = buildLabelPdfFilename(
+        sourceFileName,
+        activeCand?.pageNum || 1,
+        activeDetectionIndex + 1
+      );
+      triggerPdfDownload(pdfBytes, filename);
+      if (activeCand?.id) {
+        updateLabelState(activeCand.id, { downloaded: true });
+      }
+      announce('Downloaded 4 by 6 PDF label.');
+      triggerExportToast('download', 1);
+    } catch {
+      if (!isStale()) {
+        announce('Could not generate 4 by 6 PDF label.');
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setIsPdfExporting(false);
+      }
+    }
+  };
+
+  const handleDownloadAllPdf = async () => {
+    const readyEntries = collectReadyLabels(queueRef.current);
+    const orderedDetections = sortDetections(allDetections, 'page');
+    const useQueueBatch = readyEntries.length > orderedDetections.length;
+    const targetEntries = useQueueBatch
+      ? readyEntries
+      : orderedDetections.map((detection) => ({
+          queueItem:
+            queueRef.current.find((q) => q.id === activeQueueIdRef.current) || {
+              id: activeQueueIdRef.current,
+              labelStateById: labelStateByIdRef.current
+            },
+          detection
+        }));
+
+    if (
+      status !== 'success' ||
+      targetEntries.length === 0 ||
+      isPdfExporting ||
+      isBatchExporting
+    ) {
+      return;
+    }
+    const runId = activeRunIdRef.current;
+    const isStale = () =>
+      activeRunIdRef.current !== runId || !isMountedRef.current;
+    setIsPdfExporting(true);
+    try {
+      const exportedEntries = [];
+      const sources = targetEntries.map(({ queueItem, detection: cand }) => async () => {
+        if (isStale()) return null;
+        const savedRot =
+          queueItem?.labelStateById?.[cand.id]?.rotationDeg ??
+          defaultRotationDegRef.current;
+        const rendered = await renderDetectionToOffscreenCanvas(
+          cand,
+          savedRot,
+          isStale,
+          queueItem?.id || activeQueueIdRef.current
+        );
+        if (rendered && cand.id) {
+          exportedEntries.push({
+            labelId: cand.id,
+            queueItemId: queueItem?.id || activeQueueIdRef.current
+          });
+        }
+        return rendered;
+      });
+      const pdfBytes = await create4x6PdfFromSources(sources);
+      if (isStale()) return;
+      const filename = buildBatchPdfFilename(
+        sourceFileName,
+        targetEntries.length
+      );
+      triggerPdfDownload(pdfBytes, filename);
+      if (exportedEntries.length > 0) {
+        markLabelsState(exportedEntries, { downloaded: true });
+      }
+      announce(
+        `Downloaded ${targetEntries.length} labels in one 4 by 6 PDF file.`
+      );
+      triggerExportToast('download', targetEntries.length);
+    } catch {
+      if (!isStale()) {
+        announce('Could not generate multi-page 4 by 6 PDF.');
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setIsPdfExporting(false);
+      }
     }
   };
 
@@ -2839,23 +3520,41 @@ function App() {
   const totalReadyLabels = queueSummary.totalReadyLabels;
   const isMultiLabelBatch = totalReadyLabels >= 2;
   const isMultiCandidateFile = allDetections.length > 1;
-  const activeDownloadFilename = activeCand
-    ? buildLabelFilename(
-        sourceFileName,
-        activeCand.pageNum || 1,
-        activeDetectionIndex + 1
-      )
-    : '';
-  const fitModeLabel = fitMode === FIT_MODES.FIT ? 'FIT LOCKED' : 'FILL 4×6';
+  const isExportBusy = isPdfExporting || isBatchExporting;
+  const activeDownloadFilename = isMultiLabelBatch
+    ? buildBatchPdfFilename(sourceFileName, totalReadyLabels)
+    : activeCand
+      ? buildLabelFilename(
+          sourceFileName,
+          activeCand.pageNum || 1,
+          activeDetectionIndex + 1
+        )
+      : '';
+  const totalPackedSheets = activeIsSheet
+    ? Math.max(1, Math.ceil(totalReadyLabels / activePreset.slots))
+    : 1;
+  const activeSheetPageNum = activeIsSheet
+    ? Math.floor(activeDetectionIndex / activePreset.slots) + 1
+    : 1;
+  const fitModeLabel = activeIsSheet
+    ? sheetPlacement === 'auto' && isMultiCandidateFile
+      ? `AUTO-PACK · SHEET ${activeSheetPageNum}/${totalPackedSheets}`
+      : `SLOT ${activePreset.slotLabels?.[selectedSlot] || selectedSlot + 1}`
+    : fitMode === FIT_MODES.FIT
+      ? 'FIT LOCKED'
+      : `FILL ${activePreset.shortLabel.toUpperCase()}`;
+  const stageTitleText = activeIsSheet
+    ? `STEP 2 · ${activePreset.label.toUpperCase()} SHEET`
+    : `STEP 2 · YOUR ${activePreset.shortLabel.toUpperCase()} LABEL`;
   const thermalPresetLabel =
     THERMAL_PRESET_OPTIONS.find((opt) => opt.id === thermalPreset)?.label ||
     'Original';
   const marginLabel = marginMm > 0 ? ` · ${marginMm}MM` : '';
   const stageMetaText = isMultiCandidateFile
-    ? `4" × 6" · LABEL ${activeDetectionIndex + 1} OF ${allDetections.length} · ${fitModeLabel}${marginLabel} · ${
+    ? `${activePreset.label.toUpperCase()} · LABEL ${activeDetectionIndex + 1} OF ${allDetections.length} · ${fitModeLabel}${marginLabel} · ${
         rotationDeg > 0 ? `ROTATED ${rotationDeg}°` : thermalPresetLabel.toUpperCase()
       }`
-    : `4" × 6" · ${fitModeLabel}${marginLabel} · ${
+    : `${activePreset.label.toUpperCase()} · ${fitModeLabel}${marginLabel} · ${
         rotationDeg > 0 ? `ROTATED ${rotationDeg}°` : thermalPresetLabel.toUpperCase()
       }`;
 
@@ -2922,6 +3621,22 @@ function App() {
     });
   }, []);
 
+  const openPrinterGuide = useCallback((triggerEl = null) => {
+    printerGuideTriggerRef.current = triggerEl || document.activeElement;
+    setPrinterGuideOpen(true);
+  }, []);
+
+  const closePrinterGuide = useCallback(() => {
+    setPrinterGuideOpen(false);
+    const trigger = printerGuideTriggerRef.current;
+    printerGuideTriggerRef.current = null;
+    requestAnimationFrame(() => {
+      if (trigger && typeof trigger.focus === 'function' && trigger.isConnected) {
+        trigger.focus();
+      }
+    });
+  }, []);
+
   const handleApplyManualCrop = useCallback(
     ({
       boundingBox,
@@ -2943,7 +3658,7 @@ function App() {
 
       if (wasError || allDetections.length === 0) {
         const manualDetection = {
-          id: `manual-p${pageNum}-${++detectionIdCounterRef.current}`,
+          id: `manual-p${pageNum || 1}-${++detectionIdCounterRef.current}`,
           queueItemId,
           sourceFileName: activeItem?.name || sourceFileName,
           boundingBox,
@@ -2966,6 +3681,8 @@ function App() {
             activeCandidateIndex: 0
           });
         }
+        resultsAccumulator.current = [manualDetection];
+        allDetectionsRef.current = [manualDetection];
         setAllDetections([manualDetection]);
         applyCrop(manualDetection, 0, null, queueItemId);
         announce('Manual crop applied. Ready to print or download.');
@@ -3003,6 +3720,8 @@ function App() {
             activeCandidateIndex: idx
           });
         }
+        resultsAccumulator.current = nextDetections;
+        allDetectionsRef.current = nextDetections;
         setAllDetections(nextDetections);
         applyCrop(updated, idx, null, queueItemId);
         announce(
@@ -3074,6 +3793,20 @@ function App() {
         ? 'Loading detector...'
         : sourceFileName;
 
+  const activeErrorCategory =
+    errorMessage?.category ||
+    (status === 'model-error'
+      ? ERROR_CATEGORIES.WORKER_INIT
+      : ERROR_CATEGORIES.ZERO_DETECTION);
+  const activeRecoveryTips = getRecoveryTips(activeErrorCategory);
+  const activeIssueUrl = buildGitHubIssueUrl({
+    category: activeErrorCategory,
+    fileType: errorMessage?.fileType || lastFileTypeRef.current,
+    pageCount:
+      errorMessage?.pageCount ?? (pdfTotalPages > 0 ? pdfTotalPages : null),
+    browserFamily: detectBrowserFamily()
+  });
+
   return (
     <>
       <div className="workbench-page" data-state={status}>
@@ -3120,6 +3853,14 @@ function App() {
                 <Moon size={14} aria-hidden="true" />
               )}
               <span>{theme === 'dark' ? 'Light Ink' : 'Dark Ink'}</span>
+            </button>
+            <button
+              type="button"
+              className="kraft-btn"
+              onClick={(e) => openPrinterGuide(e.currentTarget)}
+            >
+              <SlidersHorizontal size={14} aria-hidden="true" />
+              <span>Print Setup</span>
             </button>
             <a
               href={COFFEE_URL}
@@ -3177,6 +3918,11 @@ function App() {
                 <p>
                   {errorMessage?.detail || MODEL_LOAD_ERROR_MESSAGE.detail}
                 </p>
+                <ul className="error-recovery-tips">
+                  {activeRecoveryTips.map((tip) => (
+                    <li key={tip}>{tip}</li>
+                  ))}
+                </ul>
                 <div className="source-actions-row">
                   <button
                     type="button"
@@ -3186,6 +3932,23 @@ function App() {
                     <RefreshCw size={14} aria-hidden="true" />
                     <span>Retry Loading Model</span>
                   </button>
+                  <button
+                    type="button"
+                    className="kraft-btn"
+                    onClick={(e) => openPrinterGuide(e.currentTarget)}
+                  >
+                    <SlidersHorizontal size={14} aria-hidden="true" />
+                    <span>Print Setup</span>
+                  </button>
+                  <a
+                    href={activeIssueUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="kraft-btn"
+                  >
+                    <ExternalLink size={14} aria-hidden="true" />
+                    <span>Report an Issue</span>
+                  </a>
                 </div>
               </div>
             )}
@@ -3312,7 +4075,9 @@ function App() {
                       found
                     </h3>
                     <p>
-                      Cropped, auto-oriented, and sized for a 4×6 thermal printer.
+                      {activePreset.id === '4x6'
+                        ? 'Cropped, auto-oriented, and sized for a 4×6 thermal printer.'
+                        : `Cropped, auto-oriented, and formatted for ${activePreset.fullName}.`}
                     </p>
                     <div className="source-actions-row">
                       <button
@@ -3496,6 +4261,11 @@ function App() {
                   {errorMessage?.title || DEFAULT_ERROR_MESSAGE.title}
                 </h3>
                 <p>{errorMessage?.detail || DEFAULT_ERROR_MESSAGE.detail}</p>
+                <ul className="error-recovery-tips">
+                  {activeRecoveryTips.map((tip) => (
+                    <li key={tip}>{tip}</li>
+                  ))}
+                </ul>
                 <div className="source-actions-row">
                   {hasMorePdfPages && (
                     <button
@@ -3536,9 +4306,26 @@ function App() {
                     className="kraft-btn"
                     onClick={() => fileInputRef.current?.click()}
                   >
-                    <Upload size={14} />
+                    <Upload size={14} aria-hidden="true" />
                     <span>Try Another File</span>
                   </button>
+                  <button
+                    type="button"
+                    className="kraft-btn"
+                    onClick={(e) => openPrinterGuide(e.currentTarget)}
+                  >
+                    <SlidersHorizontal size={14} aria-hidden="true" />
+                    <span>Print Setup</span>
+                  </button>
+                  <a
+                    href={activeIssueUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="kraft-btn"
+                  >
+                    <ExternalLink size={14} aria-hidden="true" />
+                    <span>Report a missed label</span>
+                  </a>
                   <button
                     type="button"
                     className="kraft-btn"
@@ -3552,28 +4339,160 @@ function App() {
           </div>
         </WorkbenchSection>
 
-        {/* STEP 2: CALIBRATED 4x6 THERMAL OUTPUT STAGE */}
+        {/* STEP 2: CALIBRATED THERMAL & MULTI-UP SHEET OUTPUT STAGE */}
         <WorkbenchSection
           className="zone-stage"
           titleId="zoneStageTitle"
-          title="STEP 2 · YOUR 4×6 LABEL"
+          title={stageTitleText}
           meta={stageMetaText}
         >
 
           <canvas ref={processedCanvasRef} style={{ display: 'none' }} />
 
-          <div className="stage-workspace">
+          {/* TWO-TIER PRESET & SHEET IMPOSITION BAR */}
+          <div className="stage-preset-bar">
+            <div className="preset-tier-row">
+              <div
+                className="preset-mode-toggle"
+                role="group"
+                aria-label="Output format mode"
+              >
+                <button
+                  type="button"
+                  className="preset-mode-btn"
+                  aria-pressed={activePreset.group === PRESET_GROUPS.THERMAL}
+                  onClick={() => handleModeChange(PRESET_GROUPS.THERMAL)}
+                >
+                  Thermal Roll
+                </button>
+                <button
+                  type="button"
+                  className="preset-mode-btn"
+                  aria-pressed={activePreset.group === PRESET_GROUPS.SHEET}
+                  onClick={() => handleModeChange(PRESET_GROUPS.SHEET)}
+                >
+                  Desktop Sheet
+                </button>
+              </div>
+
+              {activeIsSheet ? (
+                <button
+                  type="button"
+                  className="preset-chip-btn cut-guides-btn"
+                  aria-pressed={showCutGuides}
+                  onClick={handleToggleCutGuides}
+                >
+                  <Scissors size={13} aria-hidden="true" />
+                  <span>Cut Guides</span>
+                </button>
+              ) : (
+                <div
+                  className="fit-mode-toggle"
+                  role="group"
+                  aria-label="Label scaling mode"
+                >
+                  <button
+                    type="button"
+                    className="fit-mode-btn"
+                    aria-pressed={fitMode === FIT_MODES.FIT}
+                    onClick={() => handleFitModeChange(FIT_MODES.FIT)}
+                    disabled={!processedImage}
+                  >
+                    Fit Ratio
+                  </button>
+                  <button
+                    type="button"
+                    className="fit-mode-btn"
+                    aria-pressed={fitMode === FIT_MODES.FILL}
+                    onClick={() => handleFitModeChange(FIT_MODES.FILL)}
+                    disabled={!processedImage}
+                  >
+                    {activePreset.id === '4x6'
+                      ? 'Fill 4×6'
+                      : `Fill ${activePreset.shortLabel}`}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div
+              className="preset-tier-row preset-size-list"
+              role="group"
+              aria-label={
+                activeIsSheet
+                  ? 'Desktop sheet layout presets'
+                  : 'Thermal label size presets'
+              }
+            >
+              {(activeIsSheet ? sheetPresets : thermalPresets).map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className="preset-chip-btn"
+                  aria-pressed={activePreset.id === preset.id}
+                  onClick={() => handlePresetSelect(preset.id)}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
+            {activeIsSheet && (
+              <div
+                className="preset-tier-row preset-slot-bar"
+                role="group"
+                aria-label="Sheet slot placement"
+              >
+                <span className="preset-slot-label">Placement:</span>
+                {isMultiLabelBatch && (
+                  <button
+                    type="button"
+                    className="preset-slot-btn"
+                    aria-pressed={sheetPlacement === 'auto'}
+                    onClick={handleAutoPackSelect}
+                  >
+                    Auto-pack ({Math.min(allDetections.length, activePreset.slots)}/
+                    {activePreset.slots})
+                  </button>
+                )}
+                {(activePreset.slotLabels || []).map((slotLabel, idx) => (
+                  <button
+                    key={slotLabel}
+                    type="button"
+                    className="preset-slot-btn"
+                    aria-label={activePreset.slotAriaLabels?.[idx] || slotLabel}
+                    aria-pressed={
+                      sheetPlacement === 'single' && selectedSlot === idx
+                    }
+                    onClick={() => handleSlotSelect(idx)}
+                  >
+                    {slotLabel}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div
+            className="stage-workspace"
+            data-preset={activePreset.id}
+            data-preset-group={activePreset.group}
+          >
             <div className="stage-dimension-bar">
-              <span>← 4 INCHES →</span>
-              <span>6 INCHES TALL</span>
+              <span>{activePreset.widthDimensionText}</span>
+              <span>{activePreset.heightDimensionText}</span>
             </div>
 
             <div className="stage-sheet-rig">
-              <div className="label-sheet-frame">
+              <div
+                className="label-sheet-frame"
+                data-preset={activePreset.id}
+                data-preset-group={activePreset.group}
+              >
                 {processedImage ? (
                   <img
                     src={processedImage}
-                    alt="Cropped 4x6 thermal shipping label"
+                    alt={`Cropped ${activePreset.printTitle}`}
                     className="cropped-label-img"
                   />
                 ) : (
@@ -3581,11 +4500,11 @@ function App() {
                     <BrandLogo size={52} />
                     <h3>Finding your label...</h3>
                     <p>
-                      Your cropped 4" × 6" shipping label will appear here
-                      automatically.
+                      Your formatted {activePreset.fullName} output will appear
+                      here automatically.
                     </p>
                     <span className="zone-meta">
-                      4" × 6" THERMAL FORMAT
+                      {activePreset.fullName.toUpperCase()} · 300 DPI
                     </span>
                   </div>
                 )}
@@ -3594,6 +4513,41 @@ function App() {
           </div>
 
           {/* THERMAL TUNING, ORIENTATION & PRIMARY COMPLETION BAR */}
+          {printNotice && (
+            <div className="print-recovery-notice" role="status">
+              <div className="print-recovery-notice-header">
+                <p className="print-recovery-notice-text">{printNotice}</p>
+                <button
+                  type="button"
+                  className="intake-notice-dismiss"
+                  onClick={() => setPrintNotice(null)}
+                  aria-label="Dismiss print notice"
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
+              <div className="print-recovery-notice-actions">
+                <button
+                  type="button"
+                  className="kraft-btn"
+                  onClick={(e) => openPrinterGuide(e.currentTarget)}
+                >
+                  <SlidersHorizontal size={14} aria-hidden="true" />
+                  <span>Print Setup</span>
+                </button>
+                <button
+                  type="button"
+                  className="kraft-btn"
+                  disabled={status !== 'success' || !processedImage}
+                  onClick={handleDownloadSingle}
+                >
+                  <Download size={14} aria-hidden="true" />
+                  <span>Download 4×6 PNG</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="stage-controls-bar">
             <div className="stage-tuning-row">
               <div className="tuning-control-group">
@@ -3640,33 +4594,35 @@ function App() {
                 </div>
               </div>
 
-              <div className="tuning-control-group">
-                <span className="tuning-control-label">Scale</span>
-                <div
-                  className="fit-mode-toggle"
-                  role="group"
-                  aria-label="Label scaling mode"
-                >
-                  <button
-                    type="button"
-                    className="fit-mode-btn"
-                    aria-pressed={fitMode === FIT_MODES.FIT}
-                    onClick={() => handleFitModeChange(FIT_MODES.FIT)}
-                    disabled={!processedImage}
+              {!activeIsSheet && (
+                <div className="tuning-control-group">
+                  <span className="tuning-control-label">Scale</span>
+                  <div
+                    className="fit-mode-toggle"
+                    role="group"
+                    aria-label="Label scaling mode"
                   >
-                    Fit Ratio
-                  </button>
-                  <button
-                    type="button"
-                    className="fit-mode-btn"
-                    aria-pressed={fitMode === FIT_MODES.FILL}
-                    onClick={() => handleFitModeChange(FIT_MODES.FILL)}
-                    disabled={!processedImage}
-                  >
-                    Fill 4×6
-                  </button>
+                    <button
+                      type="button"
+                      className="fit-mode-btn"
+                      aria-pressed={fitMode === FIT_MODES.FIT}
+                      onClick={() => handleFitModeChange(FIT_MODES.FIT)}
+                      disabled={!processedImage}
+                    >
+                      Fit Ratio
+                    </button>
+                    <button
+                      type="button"
+                      className="fit-mode-btn"
+                      aria-pressed={fitMode === FIT_MODES.FILL}
+                      onClick={() => handleFitModeChange(FIT_MODES.FILL)}
+                      disabled={!processedImage}
+                    >
+                      Fill 4×6
+                    </button>
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
 
             <div className="stage-actions-row">
@@ -3711,33 +4667,41 @@ function App() {
                       <button
                         type="button"
                         className="kraft-btn-primary"
-                        onClick={handlePrintAll}
                         disabled={
                           status !== 'success' ||
                           !processedImage ||
-                          isBatchExporting
+                          isExportBusy
                         }
+                        onClick={handleDownloadAllPdf}
                       >
-                        <Printer size={15} />
+                        <Download size={15} />
                         <span>
-                          {isBatchExporting
-                            ? 'Preparing…'
-                            : `Print All (${totalReadyLabels})`}
+                          {isPdfExporting
+                            ? 'Generating PDF…'
+                            : 'Download All (PDF)'}
                         </span>
                       </button>
                       <button
                         type="button"
                         className="kraft-btn"
-                        onClick={handlePrint}
-                        disabled={status !== 'success' || !processedImage}
+                        disabled={
+                          status !== 'success' ||
+                          !processedImage ||
+                          isExportBusy
+                        }
+                        onClick={handleDownloadSinglePdf}
                       >
-                        <Printer size={15} />
-                        <span>Print 4×6 Label</span>
+                        <Download size={15} />
+                        <span>Download 4×6 PDF</span>
                       </button>
                       <button
                         type="button"
                         className="kraft-btn"
-                        disabled={status !== 'success' || !processedImage}
+                        disabled={
+                          status !== 'success' ||
+                          !processedImage ||
+                          isExportBusy
+                        }
                         onClick={handleDownloadSingle}
                       >
                         <Download size={15} />
@@ -3749,12 +4713,46 @@ function App() {
                         disabled={
                           status !== 'success' ||
                           !processedImage ||
-                          isBatchExporting
+                          isExportBusy
                         }
                         onClick={handleDownloadAll}
                       >
                         <Download size={15} />
                         <span>Download All PNGs</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="kraft-btn"
+                        onClick={handlePrintAll}
+                        disabled={
+                          status !== 'success' ||
+                          !processedImage ||
+                          isExportBusy
+                        }
+                      >
+                        <Printer size={15} />
+                        <span>
+                          {isBatchExporting
+                            ? 'Preparing…'
+                            : activeIsSheet
+                              ? `Print All (${totalPackedSheets} ${
+                                  totalPackedSheets === 1 ? 'Sheet' : 'Sheets'
+                                })`
+                              : `Print All (${totalReadyLabels})`}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="kraft-btn"
+                        onClick={handlePrint}
+                        disabled={
+                          status !== 'success' ||
+                          !processedImage ||
+                          isExportBusy
+                        }
+                      >
+                        <Printer size={15} />
+                        <span>Print 4×6 Label</span>
                       </button>
                     </>
                   ) : (
@@ -3763,22 +4761,60 @@ function App() {
                         type="button"
                         className="kraft-btn"
                         onClick={handlePrint}
-                        disabled={status !== 'success' || !processedImage}
+                        disabled={
+                          status !== 'success' ||
+                          !processedImage ||
+                          isExportBusy
+                        }
                       >
                         <Printer size={15} />
-                        <span>Print 4×6 Label</span>
+                        <span>
+                          {activeIsSheet
+                            ? `Print ${activePreset.shortLabel}`
+                            : `Print ${activePreset.shortLabel} Label`}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="kraft-btn"
+                        disabled={
+                          status !== 'success' ||
+                          !processedImage ||
+                          isExportBusy
+                        }
+                        onClick={handleDownloadSingle}
+                      >
+                        <Download size={15} />
+                        <span>Download {activePreset.shortLabel} PNG</span>
                       </button>
                       <button
                         type="button"
                         className="kraft-btn-primary"
-                        disabled={status !== 'success' || !processedImage}
-                        onClick={handleDownloadSingle}
+                        disabled={
+                          status !== 'success' ||
+                          !processedImage ||
+                          isExportBusy
+                        }
+                        onClick={handleDownloadSinglePdf}
                       >
                         <Download size={16} />
-                        <span>Download 4×6 PNG</span>
+                        <span>
+                          {isPdfExporting
+                            ? 'Generating PDF…'
+                            : 'Download 4×6 PDF'}
+                        </span>
                       </button>
                     </>
                   )}
+                  <button
+                    type="button"
+                    className="kraft-btn export-setup-btn"
+                    onClick={(e) => openPrinterGuide(e.currentTarget)}
+                    aria-label="Print Setup, open 4x6 thermal printer guide"
+                  >
+                    <SlidersHorizontal size={14} aria-hidden="true" />
+                    <span>Print Setup</span>
+                  </button>
                 </div>
                 {status === 'success' && activeDownloadFilename && (
                   <span className="export-filename-caption">
@@ -3810,6 +4846,10 @@ function App() {
             onApply={handleApplyManualCrop}
           />
         )}
+
+        {printerGuideOpen && (
+          <PrinterGuideDrawer onClose={closePrinterGuide} />
+        )}
       </div>
 
       {status === 'success' && (batchPrintImages?.length > 0 || processedImage) && (
@@ -3831,7 +4871,7 @@ function App() {
             <img
               ref={printImageRef}
               src={processedImage}
-              alt="Cropped 4x6 thermal shipping label"
+              alt={`Cropped ${activePreset.printTitle}`}
               className="print-sheet-img"
             />
           )}
