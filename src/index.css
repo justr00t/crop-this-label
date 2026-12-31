@@ -1,7 +1,3 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
-
 /* ==========================================================================
    DIRECTION 5: KRAFT PRESS (seed: hue 69.12 · chroma: balanced · harmony: analogous)
    Verbatim palette.mjs output from DESIGN.md + Semantic & Structural Tokens
@@ -111,6 +107,27 @@
   box-sizing: border-box;
   margin: 0;
   padding: 0;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+button {
+  font-family: inherit;
+  font-size: 100%;
+  line-height: inherit;
+  color: inherit;
+}
+
+img,
+svg {
+  display: block;
+}
+
+img {
+  max-width: 100%;
+  height: auto;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -379,13 +396,31 @@ div.label-sheet-frame {
   position: relative;
 }
 
+/* Visually Hidden Live Region / Screen Reader Utility */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 /* Keyboard Focus Ring */
 button:focus-visible,
 a:focus-visible,
 [role="button"]:focus-visible,
-.guide-faq summary:focus-visible {
+.guide-faq summary:focus-visible,
+[tabindex="-1"]:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+}
+
+[tabindex="-1"]:focus:not(:focus-visible) {
+  outline: none;
 }
 
 @media (max-width: 900px) {

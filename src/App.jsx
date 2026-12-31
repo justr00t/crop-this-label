@@ -11,12 +11,13 @@ import {
   Moon,
   X
 } from 'lucide-react';
-import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
-import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
+import * as pdfjsLib from 'pdfjs-dist/build/pdf.mjs';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import modelUrl from './assets/label-model.onnx';
 import { BrandLogo } from './components/BrandLogo';
 import { FileDropzone } from './components/FileDropzone';
 import { WorkbenchSection } from './components/WorkbenchSection';
+import { useWorkbenchAccessibility } from './hooks/useWorkbenchAccessibility';
 import {
   DETECTION_SIZE,
   computeDetectionScale,
@@ -146,6 +147,18 @@ function App() {
   const [scanningProgress, setScanningProgress] = useState({ current: 0, total: 0 });
   const [errorMessage, setErrorMessage] = useState(null);
 
+  const {
+    announcement,
+    announce,
+    markUserReset,
+    dropzoneRef,
+    processingHeadingRef,
+    successHeadingRef,
+    errorHeadingRef
+  } = useWorkbenchAccessibility(status);
+
+  const statusRef = useRef(status);
+  const hasAnnouncedEngineReadyRef = useRef(false);
   const workerRef = useRef(null);
   const workerReadyPromiseRef = useRef(null);
   const workerInitFailedRef = useRef(false);
@@ -179,6 +192,10 @@ function App() {
     setTheme(next);
     document.documentElement.setAttribute('data-theme', next);
   };
+
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
 
   const releaseDocumentResources = useCallback(() => {
     cropRequestIdRef.current += 1;
@@ -279,6 +296,14 @@ function App() {
       const { type, requestId, payload, message, simdFailed } = e.data || {};
       if (type === 'init-success') {
         settleResolve();
+        if (!hasAnnouncedEngineReadyRef.current) {
+          hasAnnouncedEngineReadyRef.current = true;
+          if (statusRef.current === 'ready') {
+            announce(
+              'Label cropper ready. Drop or select a shipping label file.'
+            );
+          }
+        }
         return;
       }
       if (type === 'init-error') {
@@ -337,6 +362,14 @@ function App() {
           current: pagesFinished.current,
           total: totalPagesRef.current
         });
+        if (
+          totalPagesRef.current > 1 &&
+          pagesFinished.current < totalPagesRef.current
+        ) {
+          announce(
+            `Scanning page ${pagesFinished.current + 1} of ${totalPagesRef.current}.`
+          );
+        }
         pending.resolve(payload);
 
         if (
@@ -351,6 +384,15 @@ function App() {
           current: pagesFinished.current,
           total: totalPagesRef.current
         });
+        if (
+          pending.sourceType === 'pdf' &&
+          totalPagesRef.current > 1 &&
+          pagesFinished.current < totalPagesRef.current
+        ) {
+          announce(
+            `Scanning page ${pagesFinished.current + 1} of ${totalPagesRef.current}.`
+          );
+        }
         pending.reject(new Error(message || 'Detection Error'));
 
         if (
@@ -411,7 +453,7 @@ function App() {
       });
 
     return worker;
-  }, []);
+  }, [announce]);
 
   const revokeProcessedImageUrl = useCallback((url) => {
     if (!url || !url.startsWith('blob:')) return;
@@ -487,12 +529,23 @@ function App() {
       ctx.restore();
       publishCanvasBlob(canvas, seq, () => {
         if (activeRunIdRef.current !== runId) return;
+        const wasProcessing = statusRef.current === 'processing';
         setErrorMessage(null);
         setStatus('success');
+        if (wasProcessing) {
+          const count = resultsAccumulator.current.length;
+          if (count === 1) {
+            announce('1 shipping label found. Ready to print or download.');
+          } else if (count > 1) {
+            announce(
+              `${count} shipping labels found. Showing Label #1. Ready to print or download.`
+            );
+          }
+        }
       });
       return true;
     },
-    [publishCanvasBlob]
+    [publishCanvasBlob, announce]
   );
 
   const renderFullResPdfPage = useCallback(async (pageIndex, isStale) => {
@@ -612,6 +665,7 @@ function App() {
         }
       } catch {
         if (isStale()) return;
+        announce('');
         setErrorMessage({
           title: 'Unable to render cropped label',
           detail:
@@ -620,7 +674,7 @@ function App() {
         setStatus('error');
       }
     },
-    [renderFullResPdfPage, drawCroppedOutput]
+    [renderFullResPdfPage, drawCroppedOutput, announce]
   );
 
   const finalizeDetections = useCallback(() => {
@@ -628,13 +682,14 @@ function App() {
       (a, b) => b.confidence - a.confidence
     );
     if (sorted.length === 0) {
+      announce('');
       setErrorMessage(DEFAULT_ERROR_MESSAGE);
       setStatus('error');
       return;
     }
     setAllDetections(sorted);
     applyCrop(sorted[0], 0);
-  }, [applyCrop]);
+  }, [applyCrop, announce]);
 
   useEffect(() => {
     finalizeDetectionsRef.current = finalizeDetections;
@@ -690,8 +745,10 @@ function App() {
     activeRunIdRef.current += 1;
     clearWorkingState();
     setSourceFileName('Waiting for file');
+    markUserReset();
     setStatus('ready');
-  }, [clearWorkingState]);
+    announce('Workbench cleared. Ready for a new shipping label file.');
+  }, [clearWorkingState, markUserReset, announce]);
 
   const handleCancelProcessing = useCallback(() => {
     activeRunIdRef.current += 1;
@@ -699,8 +756,16 @@ function App() {
     spawnWorker();
     clearWorkingState();
     setSourceFileName('Waiting for file');
+    markUserReset();
     setStatus('ready');
-  }, [rejectPendingWorkerRequests, spawnWorker, clearWorkingState]);
+    announce('Scanning cancelled. Ready for a new shipping label file.');
+  }, [
+    rejectPendingWorkerRequests,
+    spawnWorker,
+    clearWorkingState,
+    markUserReset,
+    announce
+  ]);
 
   const sendImageDataToWorker = useCallback(
     async (imageData, sourceWidth, sourceHeight, pageIndex, runId, sourceType) => {
@@ -832,6 +897,9 @@ function App() {
 
       totalPagesRef.current = totalPages;
       setScanningProgress({ current: 0, total: totalPages });
+      if (totalPages > 1) {
+        announce(`Scanning ${totalPages} pages. Page 1 of ${totalPages}.`);
+      }
       pageThumbnailsRef.current = new Array(totalPages);
 
       const pagePromises = [];
@@ -925,7 +993,7 @@ function App() {
 
       await Promise.all(pagePromises);
     },
-    [sendImageDataToWorker]
+    [sendImageDataToWorker, announce]
   );
 
   const processFile = useCallback(
@@ -935,6 +1003,7 @@ function App() {
       const validation = validateUploadedFile(uploadedFile);
       if (!validation.ok) {
         clearWorkingState();
+        announce('');
         setSourceFileName(uploadedFile.name || 'Unsupported file');
         setErrorMessage({
           title: validation.title,
@@ -948,6 +1017,11 @@ function App() {
       clearWorkingState();
       setSourceFileName(uploadedFile.name || 'Pasted Image');
       setStatus('processing');
+      announce(
+        validation.isPdf
+          ? 'Scanning PDF for shipping labels.'
+          : 'Scanning image for shipping labels.'
+      );
 
       try {
         if (validation.isPdf) {
@@ -968,6 +1042,7 @@ function App() {
         }
         activeRunIdRef.current += 1;
         clearWorkingState();
+        announce('');
         setSourceFileName(uploadedFile.name || 'Pasted Image');
         setErrorMessage({
           title: 'Could not process file',
@@ -978,7 +1053,7 @@ function App() {
         setStatus('error');
       }
     },
-    [status, clearWorkingState, processPdf, dispatchImageToWorker]
+    [status, clearWorkingState, processPdf, dispatchImageToWorker, announce]
   );
   useEffect(() => {
     const handlePaste = (e) => {
@@ -1056,13 +1131,20 @@ function App() {
     buffer.height = 0;
 
     const seq = ++processedImageSeqRef.current;
-    setRotationDeg((prev) => (prev + angle) % 360);
+    const nextRotation = (rotationDeg + angle) % 360;
+    setRotationDeg(nextRotation);
     publishCanvasBlob(canvas, seq);
+    announce(
+      nextRotation === 0
+        ? 'Label rotated to 0 degrees. Ready to print.'
+        : `Label rotated to ${nextRotation} degrees.`
+    );
   };
 
   const handleResetRotation = () => {
     if (allDetections[detectionIndex]) {
       applyCrop(allDetections[detectionIndex], detectionIndex);
+      announce('Label orientation reset to 0 degrees.');
     }
   };
 
@@ -1163,14 +1245,27 @@ function App() {
 
       event.preventDefault();
       candidateOptionRefs.current[nextIdx]?.focus();
-      if (nextIdx !== activeDetectionIndex && allDetections[nextIdx]) {
-        applyCrop(allDetections[nextIdx], nextIdx);
+      const nextCand = allDetections[nextIdx];
+      if (nextIdx !== activeDetectionIndex && nextCand) {
+        applyCrop(nextCand, nextIdx);
+        announce(
+          `Selected Label #${nextIdx + 1} of ${allDetections.length}, page ${nextCand.pageNum || 1} of ${nextCand.pageTotal || 1}.`
+        );
       }
     },
-    [allDetections, activeDetectionIndex, applyCrop]
+    [allDetections, activeDetectionIndex, applyCrop, announce]
   );
   return (
     <div className="workbench-page" data-state={status}>
+      <div
+        className="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {announcement}
+      </div>
+
       {/* TOP INSTRUMENT BAR / MASTHEAD */}
       <header className="app-masthead">
         <div className="masthead-inner">
@@ -1238,6 +1333,7 @@ function App() {
                 <FileDropzone
                   status={status}
                   isDragging={isDragging}
+                  triggerRef={dropzoneRef}
                   onBrowse={() => fileInputRef.current?.click()}
                   onDragOver={handleDragOver}
                   onDragLeave={handleDragLeave}
@@ -1267,7 +1363,7 @@ function App() {
                   <span className="sheet-bbox-badge">SCANNING...</span>
                 </div>
                 <div className="source-summary">
-                  <h3>
+                  <h3 ref={processingHeadingRef} tabIndex={-1}>
                     {scanningProgress.total > 1
                       ? `Finding your shipping label (page ${Math.min(
                           scanningProgress.current + 1,
@@ -1329,7 +1425,7 @@ function App() {
                     )}
                   </div>
                   <div className="source-summary">
-                    <h3>
+                    <h3 ref={successHeadingRef} tabIndex={-1}>
                       {allDetections.length}{' '}
                       {allDetections.length === 1
                         ? 'shipping label'
@@ -1379,7 +1475,12 @@ function App() {
                         aria-selected={idx === activeDetectionIndex}
                         tabIndex={idx === activeDetectionIndex ? 0 : -1}
                         className="cand-btn"
-                        onClick={() => applyCrop(cand, idx)}
+                        onClick={() => {
+                          applyCrop(cand, idx);
+                          announce(
+                            `Selected Label #${idx + 1} of ${allDetections.length}, page ${cand.pageNum || 1} of ${cand.pageTotal || 1}.`
+                          );
+                        }}
                         onKeyDown={(event) =>
                           handleCandidateOptionKeyDown(event, idx)
                         }
@@ -1404,7 +1505,9 @@ function App() {
 
             {status === 'error' && (
               <div className="error-callout" role="alert">
-                <h3>{errorMessage?.title || DEFAULT_ERROR_MESSAGE.title}</h3>
+                <h3 ref={errorHeadingRef} tabIndex={-1}>
+                  {errorMessage?.title || DEFAULT_ERROR_MESSAGE.title}
+                </h3>
                 <p>{errorMessage?.detail || DEFAULT_ERROR_MESSAGE.detail}</p>
                 <div className="source-actions-row">
                   <button
