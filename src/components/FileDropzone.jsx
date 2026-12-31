@@ -4,6 +4,7 @@ import { Upload } from 'lucide-react';
 export function FileDropzone({
   status = 'ready',
   isDragging = false,
+  triggerRef,
   onBrowse,
   onDragOver,
   onDragLeave,
@@ -62,6 +63,7 @@ export function FileDropzone({
           : 'Or click to browse · Press Ctrl+V to paste from clipboard · Multi-page PDF, PNG, JPG, WEBP'}
       </p>
       <button
+        ref={triggerRef}
         type="button"
         className="kraft-btn dropzone-trigger"
         disabled={isDisabled}
