@@ -82,7 +82,7 @@ test('Step 1 header metadata truncates long filenames with ellipsis and exposes 
     /\.zone-header\s+\.zone-meta\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/
   );
   assert.match(sectionJsx, /<span className="zone-meta" title=\{metaTitle\}>/);
-  assert.match(appJsx, /titleId="zoneIntakeTitle"[\s\S]*?meta=\{sourceFileName\}[\s\S]*?metaTitle=\{sourceFileName\}/);
+  assert.match(appJsx, /titleId="zoneIntakeTitle"[\s\S]*?meta=\{intakeMeta\}[\s\S]*?metaTitle=\{intakeMeta\}/);
 });
 
 test('CSS preserves Kraft Press token discipline with zero raw color literals in component styles', () => {

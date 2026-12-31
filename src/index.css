@@ -232,14 +232,16 @@ main.workbench-shell {
 
 .workbench-page[data-state="loading"] main.workbench-shell,
 .workbench-page[data-state="ready"] main.workbench-shell,
-.workbench-page[data-state="error"] main.workbench-shell {
+.workbench-page[data-state="error"] main.workbench-shell,
+.workbench-page[data-state="model-error"] main.workbench-shell {
   max-width: 620px;
   grid-template-columns: 1fr;
 }
 
 .workbench-page[data-state="loading"] section.zone-stage,
 .workbench-page[data-state="ready"] section.zone-stage,
-.workbench-page[data-state="error"] section.zone-stage {
+.workbench-page[data-state="error"] section.zone-stage,
+.workbench-page[data-state="model-error"] section.zone-stage {
   display: none;
 }
 
