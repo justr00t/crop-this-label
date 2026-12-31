@@ -6,7 +6,7 @@ import react from '@vitejs/plugin-react'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ORT_DIST_DIR = path.resolve(__dirname, 'node_modules/onnxruntime-web/dist')
-const ORT_WASM_FILES = ['ort-wasm.wasm']
+const ORT_WASM_FILES = ['ort-wasm.wasm', 'ort-wasm-simd.wasm']
 
 function onnxRuntimeWasmPlugin() {
   return {
