@@ -3,6 +3,7 @@ import {
   Upload,
   RotateCw,
   RotateCcw,
+  RefreshCw,
   FlipVertical,
   Printer,
   Download,
@@ -26,6 +27,14 @@ import {
   canvasToObjectUrl
 } from './utils/pdfPipeline';
 import { buildPrintDocumentHtml } from './utils/printDocument';
+import {
+  MODEL_STARTUP_TIMEOUT_MS,
+  MODEL_LOAD_ERROR_MESSAGE,
+  isUploadBlockedStatus,
+  isFatalWorkerError,
+  formatDetectorError,
+  resolvePdfCompletionOutcome
+} from './utils/modelLifecycle';
 import './App.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -133,7 +142,7 @@ function createInitError(message) {
 const COFFEE_URL = 'https://buymeacoffee.com/cropthislabel';
 
 function App() {
-  const [status, setStatus] = useState('ready');
+  const [status, setStatus] = useState('loading');
   const [theme, setTheme] = useState(
     () => document.documentElement.getAttribute('data-theme') || 'light'
   );
@@ -158,10 +167,11 @@ function App() {
   } = useWorkbenchAccessibility(status);
 
   const statusRef = useRef(status);
-  const hasAnnouncedEngineReadyRef = useRef(false);
   const workerRef = useRef(null);
   const workerReadyPromiseRef = useRef(null);
   const workerInitFailedRef = useRef(false);
+  const modelInitRunIdRef = useRef(0);
+  const modelInitInFlightRef = useRef(false);
   const disableSimdRef = useRef(false);
   const modelAbortControllerRef = useRef(null);
   const rejectWorkerInitRef = useRef(null);
@@ -185,6 +195,8 @@ function App() {
   const totalPagesRef = useRef(0);
   const resultsAccumulator = useRef([]);
   const pagesFinished = useRef(0);
+  const pageFailuresRef = useRef(0);
+  const lastWorkerErrorRef = useRef(null);
   const finalizeDetectionsRef = useRef(null);
 
   const toggleTheme = () => {
@@ -223,6 +235,8 @@ function App() {
     totalPagesRef.current = 0;
     resultsAccumulator.current = [];
     pagesFinished.current = 0;
+    pageFailuresRef.current = 0;
+    lastWorkerErrorRef.current = null;
   }, []);
 
   const rejectPendingWorkerRequests = useCallback(() => {
@@ -258,10 +272,19 @@ function App() {
     let resolveInit;
     let rejectInit;
     let initSettled = false;
+    let initTimeoutId = null;
+
+    const clearInitTimeout = () => {
+      if (initTimeoutId !== null) {
+        clearTimeout(initTimeoutId);
+        initTimeoutId = null;
+      }
+    };
 
     const settleResolve = () => {
       if (!initSettled) {
         initSettled = true;
+        clearInitTimeout();
         if (rejectWorkerInitRef.current === settleReject) {
           rejectWorkerInitRef.current = null;
         }
@@ -272,6 +295,7 @@ function App() {
     const settleReject = (err) => {
       if (!initSettled) {
         initSettled = true;
+        clearInitTimeout();
         if (rejectWorkerInitRef.current === settleReject) {
           rejectWorkerInitRef.current = null;
         }
@@ -286,8 +310,22 @@ function App() {
       resolveInit = resolve;
       rejectInit = reject;
     });
-    // Prevent unhandled rejection if background warmup fails before an upload
+    // Prevent unhandled rejection if caller does not attach immediately
     initPromise.catch(() => {});
+
+    initTimeoutId = setTimeout(() => {
+      if (initSettled) return;
+      controller.abort();
+      if (workerRef.current === worker) {
+        worker.terminate();
+        workerRef.current = null;
+      }
+      settleReject(
+        createInitError(
+          'Timed out while initializing the label detection model.'
+        )
+      );
+    }, MODEL_STARTUP_TIMEOUT_MS);
 
     rejectWorkerInitRef.current = settleReject;
     workerReadyPromiseRef.current = initPromise;
@@ -296,19 +334,12 @@ function App() {
       const { type, requestId, payload, message, simdFailed } = e.data || {};
       if (type === 'init-success') {
         settleResolve();
-        if (!hasAnnouncedEngineReadyRef.current) {
-          hasAnnouncedEngineReadyRef.current = true;
-          if (statusRef.current === 'ready') {
-            announce(
-              'Label cropper ready. Drop or select a shipping label file.'
-            );
-          }
-        }
         return;
       }
       if (type === 'init-error') {
         if (simdFailed && !disableSimdRef.current) {
           disableSimdRef.current = true;
+          clearInitTimeout();
           if (rejectWorkerInitRef.current === settleReject) {
             rejectWorkerInitRef.current = null;
           }
@@ -379,12 +410,20 @@ function App() {
           finalizeDetectionsRef.current?.();
         }
       } else {
+        const workerErr = new Error(message || 'Detection Error');
+        workerErr.isWorkerError = true;
+        if (isFatalWorkerError(workerErr)) {
+          workerErr.isFatalWorkerError = true;
+        }
+        pageFailuresRef.current += 1;
+        lastWorkerErrorRef.current = workerErr;
         pagesFinished.current += 1;
         setScanningProgress({
           current: pagesFinished.current,
           total: totalPagesRef.current
         });
         if (
+          !workerErr.isFatalWorkerError &&
           pending.sourceType === 'pdf' &&
           totalPagesRef.current > 1 &&
           pagesFinished.current < totalPagesRef.current
@@ -393,9 +432,10 @@ function App() {
             `Scanning page ${pagesFinished.current + 1} of ${totalPagesRef.current}.`
           );
         }
-        pending.reject(new Error(message || 'Detection Error'));
+        pending.reject(workerErr);
 
         if (
+          !workerErr.isFatalWorkerError &&
           pending.sourceType === 'pdf' &&
           pagesFinished.current >= totalPagesRef.current &&
           totalPagesRef.current > 0
@@ -406,11 +446,16 @@ function App() {
     };
 
     worker.onerror = () => {
+      const crashError = new Error(
+        'Label detection worker encountered an error.'
+      );
+      crashError.isWorkerError = true;
+      crashError.isFatalWorkerError = true;
       settleReject(
         createInitError('Label detection worker encountered an error.')
       );
       for (const pending of pendingWorkerRequestsRef.current.values()) {
-        pending.reject(new Error('Label detection worker encountered an error.'));
+        pending.reject(crashError);
       }
       pendingWorkerRequestsRef.current.clear();
     };
@@ -681,7 +726,19 @@ function App() {
     const sorted = [...resultsAccumulator.current].sort(
       (a, b) => b.confidence - a.confidence
     );
-    if (sorted.length === 0) {
+    const outcome = resolvePdfCompletionOutcome({
+      totalPages: totalPagesRef.current,
+      detectionsCount: sorted.length,
+      failedPages: pageFailuresRef.current,
+      lastWorkerError: lastWorkerErrorRef.current
+    });
+    if (outcome.kind === 'worker-error') {
+      announce('');
+      setErrorMessage(outcome.error);
+      setStatus('error');
+      return;
+    }
+    if (outcome.kind === 'no-label') {
       announce('');
       setErrorMessage(DEFAULT_ERROR_MESSAGE);
       setStatus('error');
@@ -695,11 +752,55 @@ function App() {
     finalizeDetectionsRef.current = finalizeDetections;
   }, [finalizeDetections]);
 
+  const startModelInitialization = useCallback(
+    async ({ force = false, focusOnReady = false } = {}) => {
+      if (!force && modelInitInFlightRef.current) {
+        return;
+      }
+
+      const initRunId = ++modelInitRunIdRef.current;
+      modelInitInFlightRef.current = true;
+      setErrorMessage(null);
+      setStatus('loading');
+
+      spawnWorker();
+      const readyPromise = workerReadyPromiseRef.current;
+
+      try {
+        if (readyPromise) {
+          await readyPromise;
+        }
+        if (modelInitRunIdRef.current !== initRunId) {
+          return;
+        }
+        modelInitInFlightRef.current = false;
+        if (focusOnReady) {
+          markUserReset();
+        }
+        setStatus('ready');
+      } catch (err) {
+        if (
+          err?.name === 'AbortError' ||
+          modelInitRunIdRef.current !== initRunId
+        ) {
+          return;
+        }
+        modelInitInFlightRef.current = false;
+        announce('');
+        setErrorMessage(formatDetectorError(err));
+        setStatus('model-error');
+      }
+    },
+    [spawnWorker, markUserReset, announce]
+  );
+
   useEffect(() => {
     document.title = 'Crop This Label — 4×6 Thermal Label Cropper';
-    spawnWorker();
+    startModelInitialization({ force: true });
 
     return () => {
+      modelInitRunIdRef.current += 1;
+      modelInitInFlightRef.current = false;
       if (modelAbortControllerRef.current) {
         modelAbortControllerRef.current.abort();
         modelAbortControllerRef.current = null;
@@ -714,7 +815,11 @@ function App() {
       workerRef.current = null;
       workerReadyPromiseRef.current = null;
     };
-  }, [spawnWorker, rejectPendingWorkerRequests, releaseDocumentResources]);
+  }, [
+    startModelInitialization,
+    rejectPendingWorkerRequests,
+    releaseDocumentResources
+  ]);
 
   useEffect(() => {
     return () => {
@@ -750,21 +855,29 @@ function App() {
     announce('Workbench cleared. Ready for a new shipping label file.');
   }, [clearWorkingState, markUserReset, announce]);
 
+  const handleRetryModelLoad = useCallback(() => {
+    if (modelInitInFlightRef.current || statusRef.current === 'loading') {
+      return;
+    }
+    activeRunIdRef.current += 1;
+    clearWorkingState();
+    setSourceFileName('Waiting for file');
+    announce('Retrying label detector initialization.');
+    startModelInitialization({ focusOnReady: true });
+  }, [clearWorkingState, announce, startModelInitialization]);
+
   const handleCancelProcessing = useCallback(() => {
     activeRunIdRef.current += 1;
     rejectPendingWorkerRequests();
-    spawnWorker();
     clearWorkingState();
     setSourceFileName('Waiting for file');
-    markUserReset();
-    setStatus('ready');
-    announce('Scanning cancelled. Ready for a new shipping label file.');
+    announce('Scanning cancelled. Reloading label detector.');
+    startModelInitialization({ force: true, focusOnReady: true });
   }, [
     rejectPendingWorkerRequests,
-    spawnWorker,
     clearWorkingState,
-    markUserReset,
-    announce
+    announce,
+    startModelInitialization
   ]);
 
   const sendImageDataToWorker = useCallback(
@@ -774,7 +887,7 @@ function App() {
       }
 
       if (!workerRef.current || workerInitFailedRef.current) {
-        spawnWorker();
+        throw createInitError('AI session not initialized.');
       }
 
       const readyPromise = workerReadyPromiseRef.current;
@@ -788,7 +901,7 @@ function App() {
 
       const worker = workerRef.current;
       if (!worker) {
-        throw createAbortError();
+        throw createInitError('AI session not initialized.');
       }
 
       const requestId = ++requestIdCounterRef.current;
@@ -817,7 +930,7 @@ function App() {
         );
       });
     },
-    [spawnWorker]
+    []
   );
 
   const dispatchImageToWorker = useCallback(
@@ -903,6 +1016,8 @@ function App() {
       pageThumbnailsRef.current = new Array(totalPages);
 
       const pagePromises = [];
+      let failedPageCount = 0;
+      let lastPageError = null;
 
       for (let i = 1; i <= totalPages; i++) {
         if (activeRunIdRef.current !== runId) throw createAbortError();
@@ -963,9 +1078,11 @@ function App() {
           if (err?.name === 'AbortError' || activeRunIdRef.current !== runId) {
             throw createAbortError();
           }
-          if (err?.isInitError) {
+          if (isFatalWorkerError(err)) {
             throw err;
           }
+          failedPageCount += 1;
+          lastPageError = err;
           return null;
         });
         pagePromises.push(workerPromise);
@@ -992,13 +1109,26 @@ function App() {
       }
 
       await Promise.all(pagePromises);
+      if (activeRunIdRef.current !== runId) {
+        throw createAbortError();
+      }
+      if (
+        resultsAccumulator.current.length === 0 &&
+        failedPageCount >= totalPages &&
+        totalPages > 0
+      ) {
+        throw (
+          lastPageError ||
+          Object.assign(new Error('Detection Error'), { isWorkerError: true })
+        );
+      }
     },
     [sendImageDataToWorker, announce]
   );
 
   const processFile = useCallback(
     async (uploadedFile) => {
-      if (!uploadedFile || status === 'loading' || status === 'processing') return;
+      if (!uploadedFile || isUploadBlockedStatus(status)) return;
 
       const validation = validateUploadedFile(uploadedFile);
       if (!validation.ok) {
@@ -1044,12 +1174,7 @@ function App() {
         clearWorkingState();
         announce('');
         setSourceFileName(uploadedFile.name || 'Pasted Image');
-        setErrorMessage({
-          title: 'Could not process file',
-          detail:
-            err?.message ||
-            'Please check that you uploaded a valid shipping label PDF or screenshot and try again.'
-        });
+        setErrorMessage(formatDetectorError(err));
         setStatus('error');
       }
     },
@@ -1057,6 +1182,7 @@ function App() {
   );
   useEffect(() => {
     const handlePaste = (e) => {
+      if (isUploadBlockedStatus(status)) return;
       const items = e.clipboardData?.items;
       if (!items) return;
       for (const item of items) {
@@ -1072,16 +1198,17 @@ function App() {
     };
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
-  }, [processFile]);
+  }, [status, processFile]);
 
   const handleFileUpload = (e) => {
+    if (isUploadBlockedStatus(status)) return;
     const file = e.target.files?.[0];
     if (file) processFile(file);
   };
 
   const handleDragOver = (e) => {
     e.preventDefault();
-    if (status !== 'loading' && status !== 'processing') {
+    if (!isUploadBlockedStatus(status)) {
       setIsDragging(true);
     }
   };
@@ -1094,6 +1221,7 @@ function App() {
   const handleDrop = (e) => {
     e.preventDefault();
     setIsDragging(false);
+    if (isUploadBlockedStatus(status)) return;
     const file = e.dataTransfer?.files?.[0];
     if (file) processFile(file);
   };
@@ -1255,6 +1383,13 @@ function App() {
     },
     [allDetections, activeDetectionIndex, applyCrop, announce]
   );
+  const intakeMeta =
+    status === 'model-error'
+      ? 'Detector offline'
+      : status === 'loading'
+        ? 'Loading detector...'
+        : sourceFileName;
+
   return (
     <div className="workbench-page" data-state={status}>
       <div
@@ -1316,7 +1451,7 @@ function App() {
           className="zone-intake"
           titleId="zoneIntakeTitle"
           title="STEP 1 · SOURCE DOCUMENT"
-          meta={sourceFileName}
+          meta={intakeMeta}
         >
           <div className="intake-body">
             <input
@@ -1324,9 +1459,30 @@ function App() {
               type="file"
               accept=".pdf,image/png,image/jpeg,image/webp"
               onChange={handleFileUpload}
-              disabled={status === 'loading' || status === 'processing'}
+              disabled={isUploadBlockedStatus(status)}
               style={{ display: 'none' }}
             />
+
+            {status === 'model-error' && (
+              <div className="error-callout" role="alert">
+                <h3 ref={errorHeadingRef} tabIndex={-1}>
+                  {errorMessage?.title || MODEL_LOAD_ERROR_MESSAGE.title}
+                </h3>
+                <p>
+                  {errorMessage?.detail || MODEL_LOAD_ERROR_MESSAGE.detail}
+                </p>
+                <div className="source-actions-row">
+                  <button
+                    type="button"
+                    className="kraft-btn"
+                    onClick={handleRetryModelLoad}
+                  >
+                    <RefreshCw size={14} aria-hidden="true" />
+                    <span>Retry Loading Model</span>
+                  </button>
+                </div>
+              </div>
+            )}
 
             {(status === 'loading' || status === 'ready') && (
               <>
@@ -1510,6 +1666,16 @@ function App() {
                 </h3>
                 <p>{errorMessage?.detail || DEFAULT_ERROR_MESSAGE.detail}</p>
                 <div className="source-actions-row">
+                  {errorMessage?.canReloadModel && (
+                    <button
+                      type="button"
+                      className="kraft-btn"
+                      onClick={handleRetryModelLoad}
+                    >
+                      <RefreshCw size={14} aria-hidden="true" />
+                      <span>Retry Loading Model</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="kraft-btn"
