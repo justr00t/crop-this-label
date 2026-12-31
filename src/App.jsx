@@ -11,8 +11,8 @@ import {
   Moon,
   X
 } from 'lucide-react';
-import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
-import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
+import * as pdfjsLib from 'pdfjs-dist/build/pdf.mjs';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import modelUrl from './assets/label-model.onnx';
 import { BrandLogo } from './components/BrandLogo';
 import { FileDropzone } from './components/FileDropzone';
