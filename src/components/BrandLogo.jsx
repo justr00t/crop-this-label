@@ -1,5 +1,3 @@
-import React from 'react';
-
 /**
  * Mark B: "The Peeled Thermal Corner" (#logo-peel)
  * 2:3 adhesive thermal shipping label with a 45-degree peeled top-right corner flap,
