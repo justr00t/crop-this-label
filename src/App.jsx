@@ -12,172 +12,12 @@ import {
   Moon,
   X
 } from 'lucide-react';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 import { BrandLogo } from './components/BrandLogo';
 import './App.css';
 
-// ============================================================================
-// CLIENT-SIDE ONNX WEB WORKER LOGIC (YOLOv8 640x640 WASM INFERENCE)
-// ============================================================================
-const WORKER_CODE = `
-  importScripts('https://cdn.jsdelivr.net/npm/onnxruntime-web@1.17.1/dist/ort.min.js');
-
-  ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.17.1/dist/';
-  ort.env.wasm.numThreads = 1;
-  ort.env.wasm.simd = false;
-  ort.env.wasm.proxy = false;
-
-  const TARGET_SIZE = 640;
-  let session = null;
-  let sessionPromise = null;
-
-  async function initSession(modelBuffer) {
-    if (session) return session;
-    if (!sessionPromise) {
-      if (!modelBuffer) {
-        throw new Error("AI session not initialized.");
-      }
-      const modelUint8 = new Uint8Array(modelBuffer);
-      sessionPromise = ort.InferenceSession.create(modelUint8, {
-        executionProviders: ['wasm'],
-        graphOptimizationLevel: 'all'
-      })
-        .then((created) => {
-          session = created;
-          return created;
-        })
-        .catch((err) => {
-          sessionPromise = null;
-          throw err;
-        });
-    }
-    return sessionPromise;
-  }
-
-  self.onmessage = async function(e) {
-    const { type, requestId, imageData, width, height, modelBuffer, pageIndex } = e.data;
-
-    if (type === 'init') {
-      try {
-        await initSession(modelBuffer);
-        self.postMessage({ type: 'init-success', requestId });
-      } catch (error) {
-        self.postMessage({
-          type: 'init-error',
-          requestId,
-          message: error?.message || "Model Initialization Error"
-        });
-      }
-      return;
-    }
-
-    try {
-      if (!session && modelBuffer) {
-        await initSession(modelBuffer);
-      } else if (sessionPromise) {
-        await sessionPromise;
-      }
-
-      if (!session) throw new Error("AI session not initialized.");
-
-      const [tensorData, xRatio, yRatio] = preprocess(imageData, width, height);
-      const tensor = new ort.Tensor('float32', tensorData, [1, 3, TARGET_SIZE, TARGET_SIZE]);
-
-      const results = await session.run({ images: tensor });
-      const output = results[Object.keys(results)[0]].data;
-
-      const candidates = getTopDetections(output, xRatio, yRatio, width, height);
-      tensor.dispose();
-
-      self.postMessage({ type: 'success', requestId, payload: { candidates, pageIndex } });
-    } catch (error) {
-      self.postMessage({
-        type: 'error',
-        requestId,
-        message: error?.message || "Detection Error",
-        pageIndex
-      });
-    }
-  };
-
-  function preprocess(data, width, height) {
-    const tensorData = new Float32Array(3 * TARGET_SIZE * TARGET_SIZE);
-    const xRatio = width / TARGET_SIZE;
-    const yRatio = height / TARGET_SIZE;
-
-    for (let y = 0; y < TARGET_SIZE; y++) {
-      for (let x = 0; x < TARGET_SIZE; x++) {
-        const srcX = Math.floor(x * xRatio);
-        const srcY = Math.floor(y * yRatio);
-        const srcIndex = (srcY * width + srcX) * 4;
-
-        const dR = (0 * TARGET_SIZE * TARGET_SIZE) + (y * TARGET_SIZE) + x;
-        const dG = (1 * TARGET_SIZE * TARGET_SIZE) + (y * TARGET_SIZE) + x;
-        const dB = (2 * TARGET_SIZE * TARGET_SIZE) + (y * TARGET_SIZE) + x;
-
-        tensorData[dR] = data[srcIndex] / 255.0;
-        tensorData[dG] = data[srcIndex + 1] / 255.0;
-        tensorData[dB] = data[srcIndex + 2] / 255.0;
-      }
-    }
-    return [tensorData, xRatio, yRatio];
-  }
-
-  function getTopDetections(output, xRatio, yRatio, imgWidth, imgHeight) {
-    const numAnchors = 8400;
-    const candidates = [];
-
-    for (let i = 0; i < numAnchors; i++) {
-      const conf = output[4 * numAnchors + i];
-      if (conf > 0.15) {
-        const xc = output[0 * numAnchors + i];
-        const yc = output[1 * numAnchors + i];
-        const w  = output[2 * numAnchors + i];
-        const h  = output[3 * numAnchors + i];
-
-        let x1 = (xc - w / 2) * xRatio;
-        let y1 = (yc - h / 2) * yRatio;
-        let finalW = w * xRatio;
-        let finalH = h * yRatio;
-
-        const px = finalW * 0.01;
-        const py = finalH * 0.01;
-        x1 = Math.max(0, x1 - px);
-        y1 = Math.max(0, y1 - py);
-        finalW = Math.min(imgWidth - x1, finalW + (px * 2));
-        finalH = Math.min(imgHeight - y1, finalH + (py * 2));
-
-        candidates.push({
-          boundingBox: [Math.floor(x1), Math.floor(y1), Math.floor(finalW), Math.floor(finalH)],
-          confidence: conf,
-          pageWidth: imgWidth,
-          pageHeight: imgHeight
-        });
-      }
-    }
-
-    candidates.sort((a, b) => b.confidence - a.confidence);
-
-    const uniqueResults = [];
-    for (const cand of candidates) {
-      const isDuplicate = uniqueResults.some(res => {
-        const xA = Math.max(cand.boundingBox[0], res.boundingBox[0]);
-        const yA = Math.max(cand.boundingBox[1], res.boundingBox[1]);
-        const xB = Math.min(cand.boundingBox[0] + cand.boundingBox[2], res.boundingBox[0] + res.boundingBox[2]);
-        const yB = Math.min(cand.boundingBox[1] + cand.boundingBox[3], res.boundingBox[1] + res.boundingBox[3]);
-        const interArea = Math.max(0, xB - xA) * Math.max(0, yB - yA);
-        const boxAArea = cand.boundingBox[2] * cand.boundingBox[3];
-        const boxBArea = res.boundingBox[2] * res.boundingBox[3];
-        const intersection = interArea / (boxAArea + boxBArea - interArea);
-        return intersection > 0.5;
-      });
-
-      if (!isDuplicate) uniqueResults.push(cand);
-      if (uniqueResults.length >= 3) break;
-    }
-
-    return uniqueResults;
-  }
-`;
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 const CONFIG = {
   TARGET_WIDTH: 1200,
@@ -317,8 +157,6 @@ function App() {
   const resultsAccumulator = useRef([]);
   const pagesFinished = useRef(0);
 
-  const getPdfLib = () => window.pdfjsLib || window['pdfjs-dist/build/pdf'];
-
   const toggleTheme = () => {
     const next = theme === 'dark' ? 'light' : 'dark';
     setTheme(next);
@@ -332,10 +170,10 @@ function App() {
     }
     workerInitializedRef.current = false;
 
-    const blob = new Blob([WORKER_CODE], { type: 'application/javascript' });
-    const workerUrl = URL.createObjectURL(blob);
-    const worker = new Worker(workerUrl);
-    URL.revokeObjectURL(workerUrl);
+    const worker = new Worker(
+      new URL('./workers/labelWorker.js', import.meta.url),
+      { type: 'module' }
+    );
 
     worker.onmessage = (e) => {
       const { type, requestId, payload, message } = e.data || {};
@@ -464,27 +302,7 @@ function App() {
       if (cancelled) return;
       spawnWorker();
 
-      if (!getPdfLib()) {
-        const pdfScript = document.createElement('script');
-        pdfScript.src =
-          'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
-        pdfScript.onload = () => {
-          const lib = getPdfLib();
-          if (lib) {
-            lib.GlobalWorkerOptions.workerSrc =
-              'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-          }
-          if (!cancelled) {
-            setStatus((prev) => (prev === 'loading' ? 'ready' : prev));
-          }
-        };
-        pdfScript.onerror = () => {
-          if (!cancelled) {
-            setStatus((prev) => (prev === 'loading' ? 'ready' : prev));
-          }
-        };
-        document.body.appendChild(pdfScript);
-      } else {
+      if (!cancelled) {
         setStatus((prev) => (prev === 'loading' ? 'ready' : prev));
       }
     };
@@ -657,15 +475,13 @@ function App() {
 
   const processPdf = useCallback(
     async (file, runId) => {
-      const lib = getPdfLib();
-      if (!lib) {
-        throw new Error('PDF processing engine is unavailable. Please refresh and try again.');
-      }
-
       const arrayBuffer = await file.arrayBuffer();
       if (activeRunIdRef.current !== runId) throw createAbortError();
 
-      const pdf = await lib.getDocument(arrayBuffer).promise;
+      const pdf = await pdfjsLib.getDocument({
+        data: arrayBuffer,
+        isEvalSupported: false
+      }).promise;
       try {
         if (activeRunIdRef.current !== runId) throw createAbortError();
 
