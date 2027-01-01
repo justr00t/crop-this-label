@@ -54,7 +54,12 @@ import {
 } from './utils/intakeQueue';
 import {
   DETECTION_SIZE,
+  MODAL_STAGE_MAX_HEIGHT,
   computeDetectionScale,
+  computeModalPreviewScale,
+  getModalPageCacheEntry,
+  setModalPageCacheEntry,
+  clearModalPageCache,
   mapBoundingBoxToFullRes,
   extractDetectionImageData,
   canvasToObjectUrl
@@ -269,6 +274,8 @@ function App() {
   const isMountedRef = useRef(true);
   const lastFileTypeRef = useRef('unknown');
   const cropModalTriggerRef = useRef(null);
+  const cropModalOpenRef = useRef(false);
+  const modalSessionIdRef = useRef(0);
   const printerGuideTriggerRef = useRef(null);
   const activeCropRef = useRef(null);
   const defaultRotationDegRef = useRef(defaultRotationDeg);
@@ -394,6 +401,13 @@ function App() {
     return bucket;
   }, []);
 
+  const revokeModalPageUrls = useCallback((queueItemId = activeQueueIdRef.current) => {
+    if (!queueItemId) return;
+    const bucket = queueResourcesRef.current.get(queueItemId);
+    if (!bucket) return;
+    clearModalPageCache(bucket.modalPageUrls);
+  }, []);
+
   const releaseResourceBucket = useCallback(
     (bucket) => {
       if (!bucket) return;
@@ -410,10 +424,7 @@ function App() {
       }
       bucket.fullPageCanvasCache.clear();
 
-      for (const url of bucket.modalPageUrls.values()) {
-        URL.revokeObjectURL(url);
-      }
-      bucket.modalPageUrls.clear();
+      clearModalPageCache(bucket.modalPageUrls);
 
       for (const url of bucket.objectUrls) {
         URL.revokeObjectURL(url);
@@ -3564,30 +3575,86 @@ function App() {
       const bucket = queueResourcesRef.current.get(queueItemId);
       if (!queueItemId || !bucket) return null;
 
-      const isStale = () => activeQueueIdRef.current !== queueItemId;
+      const sessionId = modalSessionIdRef.current;
+      const isStale = () =>
+        activeQueueIdRef.current !== queueItemId ||
+        !cropModalOpenRef.current ||
+        modalSessionIdRef.current !== sessionId ||
+        !isMountedRef.current;
 
       if (bucket.sourceType === 'pdf' && bucket.pdfDoc) {
-        const fullCanvas = await renderFullResPdfPage(
-          pageIndex,
-          isStale,
-          queueItemId
-        );
-        if (!fullCanvas || isStale()) return null;
+        const cached = getModalPageCacheEntry(bucket.modalPageUrls, pageIndex);
+        if (cached) {
+          return cached;
+        }
 
-        let src = bucket.modalPageUrls.get(pageIndex);
-        if (!src) {
-          src = await canvasToObjectUrl(fullCanvas, 'image/jpeg', 0.92);
+        const pdf = bucket.pdfDoc;
+        const page = await pdf.getPage(pageIndex + 1);
+        const previewCanvas = document.createElement('canvas');
+        try {
+          if (isStale()) return null;
+
+          const baseViewport = page.getViewport({ scale: 1.0 });
+          const stageMaxHeight =
+            typeof window !== 'undefined' && Number.isFinite(window.innerHeight)
+              ? Math.min(window.innerHeight * 0.62, MODAL_STAGE_MAX_HEIGHT)
+              : MODAL_STAGE_MAX_HEIGHT;
+          const desiredScale = computeModalPreviewScale(
+            baseViewport.width,
+            baseViewport.height,
+            {
+              stageMaxHeight,
+              devicePixelRatio:
+                typeof window !== 'undefined' ? window.devicePixelRatio : 1
+            }
+          );
+          const renderScale = computeBoundedPdfScale(
+            baseViewport.width,
+            baseViewport.height,
+            desiredScale
+          );
+          const viewport = page.getViewport({ scale: renderScale });
+          const previewWidth = Math.max(
+            1,
+            Math.min(MAX_CANVAS_EDGE, Math.floor(viewport.width))
+          );
+          const previewHeight = Math.max(
+            1,
+            Math.min(MAX_CANVAS_EDGE, Math.floor(viewport.height))
+          );
+
+          previewCanvas.width = previewWidth;
+          previewCanvas.height = previewHeight;
+          const context = previewCanvas.getContext('2d');
+          if (!context) {
+            throw new Error('Could not acquire 2D canvas context.');
+          }
+          context.fillStyle = 'white';
+          context.fillRect(0, 0, previewWidth, previewHeight);
+          await page.render({ canvasContext: context, viewport }).promise;
+
+          if (isStale()) return null;
+
+          const src = await canvasToObjectUrl(previewCanvas, 'image/jpeg', 0.92);
           if (isStale()) {
             URL.revokeObjectURL(src);
             return null;
           }
-          bucket.modalPageUrls.set(pageIndex, src);
+
+          const entry = {
+            src,
+            width: previewWidth,
+            height: previewHeight
+          };
+          setModalPageCacheEntry(bucket.modalPageUrls, pageIndex, entry);
+          return entry;
+        } finally {
+          previewCanvas.width = 0;
+          previewCanvas.height = 0;
+          if (typeof page.cleanup === 'function') {
+            page.cleanup();
+          }
         }
-        return {
-          src,
-          width: fullCanvas.width,
-          height: fullCanvas.height
-        };
       }
 
       if (bucket.sourceImage) {
@@ -3602,16 +3669,21 @@ function App() {
 
       return null;
     },
-    [renderFullResPdfPage]
+    []
   );
 
   const openManualCropModal = useCallback((triggerEl = null) => {
     cropModalTriggerRef.current = triggerEl || document.activeElement;
+    modalSessionIdRef.current += 1;
+    cropModalOpenRef.current = true;
     setCropModalOpen(true);
   }, []);
 
   const closeManualCropModal = useCallback(() => {
+    cropModalOpenRef.current = false;
+    modalSessionIdRef.current += 1;
     setCropModalOpen(false);
+    revokeModalPageUrls(activeQueueIdRef.current);
     const trigger = cropModalTriggerRef.current;
     cropModalTriggerRef.current = null;
     requestAnimationFrame(() => {
@@ -3619,7 +3691,7 @@ function App() {
         trigger.focus();
       }
     });
-  }, []);
+  }, [revokeModalPageUrls]);
 
   const openPrinterGuide = useCallback((triggerEl = null) => {
     printerGuideTriggerRef.current = triggerEl || document.activeElement;
@@ -3654,7 +3726,12 @@ function App() {
       const currentSourceType =
         bucket?.sourceType || (bucket?.pdfDoc ? 'pdf' : 'image');
 
+      cropModalOpenRef.current = false;
+      modalSessionIdRef.current += 1;
       setCropModalOpen(false);
+      revokeModalPageUrls(queueItemId);
+
+      const safePdfPageSrc = bucket?.pageThumbnails?.[pageIndex] || null;
 
       if (wasError || allDetections.length === 0) {
         const manualDetection = {
@@ -3663,7 +3740,7 @@ function App() {
           sourceFileName: activeItem?.name || sourceFileName,
           boundingBox,
           confidence: 1,
-          pageSrc,
+          pageSrc: currentSourceType === 'pdf' ? safePdfPageSrc : pageSrc,
           pageIndex,
           pageNum,
           pageTotal: pageTotal || activeItem?.sourcePageCount || 1,
@@ -3696,17 +3773,18 @@ function App() {
             ? detectionIndex
             : 0;
         const existing = allDetections[idx];
+        const resolvedSourceType = existing.sourceType || currentSourceType;
         const updated = {
           ...existing,
           boundingBox,
-          pageSrc,
+          pageSrc: resolvedSourceType === 'pdf' ? safePdfPageSrc : pageSrc,
           pageIndex,
           pageNum,
           pageTotal:
             pageTotal || existing.pageTotal || activeItem?.sourcePageCount || 1,
           pageWidth,
           pageHeight,
-          sourceType: existing.sourceType || currentSourceType,
+          sourceType: resolvedSourceType,
           isManual: true
         };
         const nextDetections = allDetections.map((item, i) =>
@@ -3743,7 +3821,8 @@ function App() {
       updateQueueItem,
       applyCrop,
       announce,
-      successHeadingRef
+      successHeadingRef,
+      revokeModalPageUrls
     ]
   );
 

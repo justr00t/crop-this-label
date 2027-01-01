@@ -57,8 +57,25 @@ export function ManualCropModal({
   const dialogRef = useRef(null);
   const stageRef = useRef(null);
   const cropBoxRef = useRef(null);
+  const latestCropBoxRef = useRef(cropBox);
   const dragStateRef = useRef(null);
+  const dragRafIdRef = useRef(null);
+  const pendingPointerRef = useRef(null);
   const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    latestCropBoxRef.current = cropBox;
+  }, [cropBox]);
+
+  useEffect(() => {
+    return () => {
+      if (dragRafIdRef.current !== null) {
+        cancelAnimationFrame(dragRafIdRef.current);
+        dragRafIdRef.current = null;
+      }
+      pendingPointerRef.current = null;
+    };
+  }, []);
 
   // Load the active page image & dimensions whenever pageIndex changes
   useEffect(() => {
@@ -175,9 +192,57 @@ export function ManualCropModal({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [onCancel]);
 
+  const commitDragPointer = useCallback(
+    (clientX, clientY) => {
+      const drag = dragStateRef.current;
+      if (!drag || !pageData) return;
+
+      const [dx, dy] = displayDeltaToSourceDelta(
+        clientX - drag.startX,
+        clientY - drag.startY,
+        drag.displayWidth,
+        drag.displayHeight,
+        pageData.width,
+        pageData.height
+      );
+
+      let nextBox = null;
+      if (drag.mode === 'move') {
+        nextBox = moveCropBox(
+          drag.startBox,
+          dx,
+          dy,
+          pageData.width,
+          pageData.height
+        );
+      } else if (drag.mode === 'resize' && drag.handle) {
+        nextBox = resizeCropBox(
+          drag.startBox,
+          drag.handle,
+          dx,
+          dy,
+          pageData.width,
+          pageData.height,
+          {
+            lockAspect,
+            targetAspect: getTargetAspect(orientation),
+            minSize: MIN_CROP_SIZE
+          }
+        );
+      }
+
+      if (nextBox) {
+        latestCropBoxRef.current = nextBox;
+        setCropBox(nextBox);
+      }
+    },
+    [pageData, lockAspect, orientation]
+  );
+
   const handlePointerDown = useCallback(
     (event, mode, handle = null) => {
-      if (!cropBox || !pageData || !stageRef.current) return;
+      const currentBox = latestCropBoxRef.current;
+      if (!currentBox || !pageData || !stageRef.current) return;
       if (event.button !== undefined && event.button !== 0) return;
 
       event.preventDefault();
@@ -186,13 +251,19 @@ export function ManualCropModal({
       const rect = stageRef.current.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
 
+      if (dragRafIdRef.current !== null) {
+        cancelAnimationFrame(dragRafIdRef.current);
+        dragRafIdRef.current = null;
+      }
+      pendingPointerRef.current = null;
+
       dragStateRef.current = {
         mode,
         handle,
         pointerId: event.pointerId,
         startX: event.clientX,
         startY: event.clientY,
-        startBox: cropBox,
+        startBox: currentBox,
         displayWidth: rect.width,
         displayHeight: rect.height
       };
@@ -205,7 +276,7 @@ export function ManualCropModal({
         }
       }
     },
-    [cropBox, pageData]
+    [pageData]
   );
 
   const handlePointerMove = useCallback(
@@ -217,62 +288,62 @@ export function ManualCropModal({
       }
 
       event.preventDefault();
-      const [dx, dy] = displayDeltaToSourceDelta(
-        event.clientX - drag.startX,
-        event.clientY - drag.startY,
-        drag.displayWidth,
-        drag.displayHeight,
-        pageData.width,
-        pageData.height
-      );
+      pendingPointerRef.current = {
+        clientX: event.clientX,
+        clientY: event.clientY
+      };
 
-      if (drag.mode === 'move') {
-        setCropBox(
-          moveCropBox(drag.startBox, dx, dy, pageData.width, pageData.height)
-        );
-      } else if (drag.mode === 'resize' && drag.handle) {
-        setCropBox(
-          resizeCropBox(
-            drag.startBox,
-            drag.handle,
-            dx,
-            dy,
-            pageData.width,
-            pageData.height,
-            {
-              lockAspect,
-              targetAspect: getTargetAspect(orientation),
-              minSize: MIN_CROP_SIZE
-            }
-          )
-        );
+      if (dragRafIdRef.current === null) {
+        dragRafIdRef.current = requestAnimationFrame(() => {
+          dragRafIdRef.current = null;
+          const pending = pendingPointerRef.current;
+          pendingPointerRef.current = null;
+          if (!pending) return;
+          commitDragPointer(pending.clientX, pending.clientY);
+        });
       }
     },
-    [pageData, lockAspect, orientation]
+    [pageData, commitDragPointer]
   );
 
-  const handlePointerUp = useCallback((event) => {
-    const drag = dragStateRef.current;
-    if (!drag) return;
-    if (drag.pointerId !== undefined && event.pointerId !== drag.pointerId) {
-      return;
-    }
-    dragStateRef.current = null;
-    if (
-      typeof event.currentTarget.releasePointerCapture === 'function' &&
-      event.pointerId !== undefined
-    ) {
-      try {
-        event.currentTarget.releasePointerCapture(event.pointerId);
-      } catch {
-        // Ignore if capture already released
+  const handlePointerUp = useCallback(
+    (event) => {
+      const drag = dragStateRef.current;
+      if (!drag) return;
+      if (drag.pointerId !== undefined && event.pointerId !== drag.pointerId) {
+        return;
       }
-    }
-  }, []);
+
+      if (dragRafIdRef.current !== null) {
+        cancelAnimationFrame(dragRafIdRef.current);
+        dragRafIdRef.current = null;
+      }
+
+      const pending = pendingPointerRef.current;
+      pendingPointerRef.current = null;
+      if (pending) {
+        commitDragPointer(pending.clientX, pending.clientY);
+      }
+
+      dragStateRef.current = null;
+      if (
+        typeof event.currentTarget.releasePointerCapture === 'function' &&
+        event.pointerId !== undefined
+      ) {
+        try {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        } catch {
+          // Ignore if capture already released
+        }
+      }
+    },
+    [commitDragPointer]
+  );
 
   const handleCropBoxKeyDown = useCallback(
     (event) => {
-      if (!cropBox || !pageData) return;
+      const currentBox = latestCropBoxRef.current;
+      if (!currentBox || !pageData) return;
       const step = event.shiftKey ? 20 : 4;
       let dx = 0;
       let dy = 0;
@@ -295,14 +366,23 @@ export function ManualCropModal({
       }
 
       event.preventDefault();
-      setCropBox(moveCropBox(cropBox, dx, dy, pageData.width, pageData.height));
+      const nextBox = moveCropBox(
+        currentBox,
+        dx,
+        dy,
+        pageData.width,
+        pageData.height
+      );
+      latestCropBoxRef.current = nextBox;
+      setCropBox(nextBox);
     },
-    [cropBox, pageData]
+    [pageData]
   );
 
   const handleResizeHandleKeyDown = useCallback(
     (event, handleId) => {
-      if (!cropBox || !pageData) return;
+      const currentBox = latestCropBoxRef.current;
+      if (!currentBox || !pageData) return;
       const step = event.shiftKey ? 20 : 4;
       let dx = 0;
       let dy = 0;
@@ -326,15 +406,23 @@ export function ManualCropModal({
 
       event.preventDefault();
       event.stopPropagation();
-      setCropBox(
-        resizeCropBox(cropBox, handleId, dx, dy, pageData.width, pageData.height, {
+      const nextBox = resizeCropBox(
+        currentBox,
+        handleId,
+        dx,
+        dy,
+        pageData.width,
+        pageData.height,
+        {
           lockAspect,
           targetAspect: getTargetAspect(orientation),
           minSize: MIN_CROP_SIZE
-        })
+        }
       );
+      latestCropBoxRef.current = nextBox;
+      setCropBox(nextBox);
     },
-    [cropBox, pageData, lockAspect, orientation]
+    [pageData, lockAspect, orientation]
   );
 
   const handleSelectLocked = () => {
