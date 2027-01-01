@@ -250,7 +250,6 @@ function App() {
   const modelInitRunIdRef = useRef(0);
   const modelInitInFlightRef = useRef(false);
   const disableSimdRef = useRef(false);
-  const modelAbortControllerRef = useRef(null);
   const rejectWorkerInitRef = useRef(null);
   const pendingWorkerRequestsRef = useRef(new Map());
   const requestIdCounterRef = useRef(0);
@@ -474,10 +473,6 @@ function App() {
   }, []);
 
   const spawnWorker = useCallback(function spawn() {
-    if (modelAbortControllerRef.current) {
-      modelAbortControllerRef.current.abort();
-      modelAbortControllerRef.current = null;
-    }
     if (rejectWorkerInitRef.current) {
       rejectWorkerInitRef.current(createAbortError());
       rejectWorkerInitRef.current = null;
@@ -487,9 +482,6 @@ function App() {
       workerRef.current = null;
     }
     workerInitFailedRef.current = false;
-
-    const controller = new AbortController();
-    modelAbortControllerRef.current = controller;
 
     const worker = new Worker(
       new URL('./workers/labelWorker.js', import.meta.url),
@@ -542,7 +534,6 @@ function App() {
 
     initTimeoutId = setTimeout(() => {
       if (initSettled) return;
-      controller.abort();
       if (workerRef.current === worker) {
         worker.terminate();
         workerRef.current = null;
@@ -681,40 +672,11 @@ function App() {
 
     workerRef.current = worker;
 
-    fetch(modelUrl, { signal: controller.signal })
-      .then((response) => {
-        if (!response.ok) {
-          throw new Error(
-            `Failed to load label detection model (HTTP ${response.status}).`
-          );
-        }
-        return response.arrayBuffer();
-      })
-      .then((buffer) => {
-        if (controller.signal.aborted || workerRef.current !== worker) {
-          return;
-        }
-        worker.postMessage(
-          {
-            type: 'init',
-            modelBuffer: buffer,
-            disableSimd: disableSimdRef.current
-          },
-          [buffer]
-        );
-      })
-      .catch((err) => {
-        if (err?.name === 'AbortError' || controller.signal.aborted) {
-          settleReject(createAbortError());
-          return;
-        }
-        console.warn('AI Model fetch failed:', err);
-        settleReject(
-          createInitError(
-            'Unable to load the label detection model. Please check your connection and try again.'
-          )
-        );
-      });
+    worker.postMessage({
+      type: 'init',
+      modelUrl,
+      disableSimd: disableSimdRef.current
+    });
 
     return worker;
   }, [announce]);
@@ -1663,10 +1625,6 @@ function App() {
     return () => {
       modelInitRunIdRef.current += 1;
       modelInitInFlightRef.current = false;
-      if (modelAbortControllerRef.current) {
-        modelAbortControllerRef.current.abort();
-        modelAbortControllerRef.current = null;
-      }
       if (rejectWorkerInitRef.current) {
         rejectWorkerInitRef.current(createAbortError());
         rejectWorkerInitRef.current = null;
