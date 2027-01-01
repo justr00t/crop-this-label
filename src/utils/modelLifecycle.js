@@ -30,11 +30,7 @@ const FATAL_WORKER_ERROR_PATTERNS = [
 ];
 
 export function isUploadBlockedStatus(status) {
-  return (
-    status === 'loading' ||
-    status === 'processing' ||
-    status === 'model-error'
-  );
+  return status === 'processing' || status === 'model-error';
 }
 
 export function isFatalWorkerError(error) {
