@@ -57,8 +57,15 @@ import {
   computeDetectionScale,
   mapBoundingBoxToFullRes,
   extractDetectionImageData,
+  canvasToBlob,
   canvasToObjectUrl
 } from './utils/pdfPipeline';
+import {
+  MAX_FULL_PAGE_CANVAS_CACHE,
+  getMatchingCroppedCacheEntry,
+  getOrRenderFullResPage,
+  groupEntriesByPage
+} from './utils/exportCache';
 import {
   PDF_PAGE_BATCH_SIZE,
   sortDetections,
@@ -142,7 +149,9 @@ const DEFAULT_ERROR_MESSAGE = {
 function createResourceBucket() {
   return {
     pdfDoc: null,
+    released: false,
     fullPageCanvasCache: new Map(),
+    fullPageRenderPromises: new Map(),
     modalPageUrls: new Map(),
     pageThumbnails: [],
     thumbnailPromises: new Map(),
@@ -398,10 +407,16 @@ function App() {
     (bucket) => {
       if (!bucket) return;
 
+      bucket.released = true;
+
       const existingPdf = bucket.pdfDoc;
       bucket.pdfDoc = null;
       if (existingPdf && typeof existingPdf.destroy === 'function') {
         Promise.resolve(existingPdf.destroy()).catch(() => {});
+      }
+
+      if (bucket.fullPageRenderPromises) {
+        bucket.fullPageRenderPromises.clear();
       }
 
       for (const canvas of bucket.fullPageCanvasCache.values()) {
@@ -421,6 +436,7 @@ function App() {
       bucket.objectUrls = [];
 
       for (const entry of bucket.croppedCache.values()) {
+        entry.blob = null;
         revokeProcessedImageUrl(entry.url);
       }
       bucket.croppedCache.clear();
@@ -743,6 +759,7 @@ function App() {
   const releaseCroppedCache = useCallback(() => {
     for (const bucket of queueResourcesRef.current.values()) {
       for (const entry of bucket.croppedCache.values()) {
+        entry.blob = null;
         revokeProcessedImageUrl(entry.url);
       }
       bucket.croppedCache.clear();
@@ -758,7 +775,8 @@ function App() {
       savedFitMode = fitModeRef.current,
       savedThermalPreset = thermalPresetRef.current,
       savedMarginMm = marginMmRef.current,
-      savedPresetId = presetIdRef.current
+      savedPresetId = presetIdRef.current,
+      blob = null
     ) => {
       if (!queueItemId || !labelId || !url) return;
       const bucket = queueResourcesRef.current.get(queueItemId);
@@ -766,12 +784,16 @@ function App() {
       const prev = bucket.croppedCache.get(labelId);
       bucket.croppedCache.set(labelId, {
         url,
+        blob,
         rotationDeg: savedRotationDeg,
         fitMode: savedFitMode,
         thermalPreset: savedThermalPreset,
         marginMm: savedMarginMm,
         presetId: savedPresetId
       });
+      if (prev) {
+        prev.blob = null;
+      }
       if (
         prev &&
         prev.url !== url &&
@@ -906,7 +928,8 @@ function App() {
             cacheMeta.fitMode || fitModeRef.current,
             cacheMeta.thermalPreset || thermalPresetRef.current,
             cacheMeta.marginMm ?? marginMmRef.current,
-            cacheMeta.presetId || presetIdRef.current
+            cacheMeta.presetId || presetIdRef.current,
+            blob
           );
         }
         releaseProcessedImageUrl(nextUrl);
@@ -958,67 +981,71 @@ function App() {
       if (!bucket) {
         throw new Error('PDF document is no longer available.');
       }
-      const cached = bucket.fullPageCanvasCache.get(pageIndex);
-      if (cached) return cached;
 
-      const pdf = bucket.pdfDoc;
-      if (!pdf) {
-        throw new Error('PDF document is no longer available.');
-      }
+      return getOrRenderFullResPage({
+        bucket,
+        pageIndex,
+        isStale,
+        maxEntries: MAX_FULL_PAGE_CANVAS_CACHE,
+        renderPage: async (isAllStale) => {
+          const pdf = bucket.pdfDoc;
+          if (!pdf) {
+            throw new Error('PDF document is no longer available.');
+          }
 
-      const page = await pdf.getPage(pageIndex + 1);
-      try {
-        if (isStale()) return null;
+          const page = await pdf.getPage(pageIndex + 1);
+          let fullCanvas = null;
+          try {
+            if (isAllStale()) return null;
 
-        const baseViewport = page.getViewport({ scale: 1.0 });
-        const renderScale = computeBoundedPdfScale(
-          baseViewport.width,
-          baseViewport.height,
-          PDF_RENDER_SCALE
-        );
-        const viewport = page.getViewport({ scale: renderScale });
-        const fullWidth = Math.max(
-          1,
-          Math.min(MAX_CANVAS_EDGE, Math.floor(viewport.width))
-        );
-        const fullHeight = Math.max(
-          1,
-          Math.min(MAX_CANVAS_EDGE, Math.floor(viewport.height))
-        );
+            const baseViewport = page.getViewport({ scale: 1.0 });
+            const renderScale = computeBoundedPdfScale(
+              baseViewport.width,
+              baseViewport.height,
+              PDF_RENDER_SCALE
+            );
+            const viewport = page.getViewport({ scale: renderScale });
+            const fullWidth = Math.max(
+              1,
+              Math.min(MAX_CANVAS_EDGE, Math.floor(viewport.width))
+            );
+            const fullHeight = Math.max(
+              1,
+              Math.min(MAX_CANVAS_EDGE, Math.floor(viewport.height))
+            );
 
-        const fullCanvas = document.createElement('canvas');
-        fullCanvas.width = fullWidth;
-        fullCanvas.height = fullHeight;
-        const context = fullCanvas.getContext('2d');
-        if (!context) {
-          fullCanvas.width = 0;
-          fullCanvas.height = 0;
-          throw new Error('Could not acquire 2D canvas context.');
-        }
-        context.fillStyle = 'white';
-        context.fillRect(0, 0, fullWidth, fullHeight);
-        await page.render({ canvasContext: context, viewport }).promise;
+            fullCanvas = document.createElement('canvas');
+            fullCanvas.width = fullWidth;
+            fullCanvas.height = fullHeight;
+            const context = fullCanvas.getContext('2d');
+            if (!context) {
+              clearCanvas(fullCanvas);
+              fullCanvas = null;
+              throw new Error('Could not acquire 2D canvas context.');
+            }
+            context.fillStyle = 'white';
+            context.fillRect(0, 0, fullWidth, fullHeight);
+            await page.render({ canvasContext: context, viewport }).promise;
 
-        if (isStale()) {
-          fullCanvas.width = 0;
-          fullCanvas.height = 0;
-          return null;
-        }
+            if (isAllStale()) {
+              clearCanvas(fullCanvas);
+              fullCanvas = null;
+              return null;
+            }
 
-        for (const [cachedKey, cachedCanvas] of bucket.fullPageCanvasCache.entries()) {
-          if (cachedKey !== pageIndex) {
-            cachedCanvas.width = 0;
-            cachedCanvas.height = 0;
-            bucket.fullPageCanvasCache.delete(cachedKey);
+            return fullCanvas;
+          } catch (err) {
+            if (fullCanvas) {
+              clearCanvas(fullCanvas);
+            }
+            throw err;
+          } finally {
+            if (typeof page.cleanup === 'function') {
+              page.cleanup();
+            }
           }
         }
-        bucket.fullPageCanvasCache.set(pageIndex, fullCanvas);
-        return fullCanvas;
-      } finally {
-        if (typeof page.cleanup === 'function') {
-          page.cleanup();
-        }
-      }
+      });
     },
     []
   );
@@ -1073,9 +1100,14 @@ function App() {
       const ctx = initPresetSheetCanvas(targetCanvas, preset);
       if (!ctx) return false;
 
-      for (let slotIdx = 0; slotIdx < sheetDetections.length; slotIdx += 1) {
+      const groupedSlots = groupEntriesByPage(sheetDetections, (cand) => {
+        if (!cand) return '__empty__';
+        const candQueueId = cand.queueItemId || activeQueueIdRef.current || '';
+        return `${candQueueId}:${cand.pageIndex ?? 0}`;
+      });
+
+      for (const { item: cand, originalIndex: slotIdx } of groupedSlots) {
         if (isStale()) return false;
-        const cand = sheetDetections[slotIdx];
         if (!cand) continue;
         const candQueueId = cand.queueItemId || activeQueueIdRef.current;
         const cropSpec = await resolveCropSpecForDetection(
@@ -1228,12 +1260,30 @@ function App() {
       isStale,
       queueItemId = detection?.queueItemId || activeQueueIdRef.current
     ) => {
-      if (!detection || !queueItemId) return null;
+      if (!detection || !queueItemId || isStale()) return null;
+      const bucket = queueResourcesRef.current.get(queueItemId);
+      if (!bucket) return null;
+
       const normalizedRot = normalizeRotationDeg(savedRotationDeg);
       const activeFitMode = fitModeRef.current;
       const activeThermal = thermalPresetRef.current;
       const activeMargin = marginMmRef.current;
       const currentPreset = getPresetById(presetIdRef.current);
+      const canUseCroppedCache = !isSheetPreset(currentPreset) && Boolean(detection.id);
+
+      if (canUseCroppedCache) {
+        const cached = getMatchingCroppedCacheEntry(bucket.croppedCache, detection.id, {
+          rotationDeg: normalizedRot,
+          fitMode: activeFitMode,
+          thermalPreset: activeThermal,
+          marginMm: activeMargin,
+          presetId: currentPreset.id
+        });
+        if (cached?.blob) {
+          return cached.blob;
+        }
+      }
+
       const tempCanvas = document.createElement('canvas');
       try {
         const cropSpec = await resolveCropSpecForDetection(
@@ -1263,13 +1313,39 @@ function App() {
           clearCanvas(tempCanvas);
           return null;
         }
-        return { canvas: tempCanvas, clearAfterEmbed: true };
+        return {
+          canvas: tempCanvas,
+          clearAfterEmbed: true,
+          onPngEncoded: canUseCroppedCache
+            ? (pngBytes) => {
+                if (
+                  isStale() ||
+                  queueResourcesRef.current.get(queueItemId) !== bucket
+                ) {
+                  return;
+                }
+                const blob = new Blob([pngBytes], { type: 'image/png' });
+                const url = URL.createObjectURL(blob);
+                setCachedCropUrl(
+                  queueItemId,
+                  detection.id,
+                  url,
+                  normalizedRot,
+                  activeFitMode,
+                  activeThermal,
+                  activeMargin,
+                  currentPreset.id,
+                  blob
+                );
+              }
+            : undefined
+        };
       } catch (err) {
         clearCanvas(tempCanvas);
         throw err;
       }
     },
-    [resolveCropSpecForDetection, drawCroppedToCanvas]
+    [resolveCropSpecForDetection, drawCroppedToCanvas, setCachedCropUrl]
   );
 
   const renderDetectionBlobUrl = useCallback(
@@ -1290,16 +1366,15 @@ function App() {
       const currentPreset = getPresetById(presetIdRef.current);
       const cached =
         !isSheetPreset(currentPreset) && detection.id
-          ? bucket.croppedCache.get(detection.id)
+          ? getMatchingCroppedCacheEntry(bucket.croppedCache, detection.id, {
+              rotationDeg: normalizedRot,
+              fitMode: activeFitMode,
+              thermalPreset: activeThermal,
+              marginMm: activeMargin,
+              presetId: currentPreset.id
+            })
           : null;
-      if (
-        cached &&
-        cached.rotationDeg === normalizedRot &&
-        cached.fitMode === activeFitMode &&
-        cached.thermalPreset === activeThermal &&
-        cached.marginMm === activeMargin &&
-        cached.presetId === currentPreset.id
-      ) {
+      if (cached) {
         return cached.url;
       }
 
@@ -1326,7 +1401,8 @@ function App() {
         );
 
         if (!drawn || isStale()) return null;
-        const url = await canvasToObjectUrl(tempCanvas, 'image/png');
+        const blob = await canvasToBlob(tempCanvas, 'image/png');
+        const url = URL.createObjectURL(blob);
         if (isStale()) {
           URL.revokeObjectURL(url);
           return null;
@@ -1340,7 +1416,8 @@ function App() {
             activeFitMode,
             activeThermal,
             activeMargin,
-            currentPreset.id
+            currentPreset.id,
+            blob
           );
         }
         return url;
@@ -3220,12 +3297,20 @@ function App() {
           }
         }
       } else {
-        for (let i = 0; i < readyEntries.length; i++) {
+        const groupedPrintEntries = groupEntriesByPage(
+          readyEntries,
+          ({ queueItem, detection: cand }) =>
+            `${queueItem.id}:${cand.pageIndex ?? 0}`
+        );
+        const orderedRendered = new Array(readyEntries.length);
+        const orderedPrinted = new Array(readyEntries.length);
+
+        for (const { item, originalIndex } of groupedPrintEntries) {
           if (isStale()) {
             pinnedUrls.forEach(releasePrintUrl);
             return;
           }
-          const { queueItem, detection: cand } = readyEntries[i];
+          const { queueItem, detection: cand } = item;
           const savedRot =
             queueItem.labelStateById?.[cand.id]?.rotationDeg ??
             defaultRotationDegRef.current;
@@ -3238,20 +3323,27 @@ function App() {
           if (url) {
             pinPrintUrl(url);
             pinnedUrls.push(url);
-            renderedEntries.push({
-              id: cand.id || `${queueItem.id}-${cand.pageNum || 1}-${i}`,
+            orderedRendered[originalIndex] = {
+              id: cand.id || `${queueItem.id}-${cand.pageNum || 1}-${originalIndex}`,
               src: url,
-              alt: `${currentPreset.printTitle} #${i + 1} (${queueItem.name}, Page ${cand.pageNum || 1})`,
+              alt: `${currentPreset.printTitle} #${originalIndex + 1} (${queueItem.name}, Page ${cand.pageNum || 1})`,
               candId: cand.id,
               queueItemId: queueItem.id
-            });
+            };
             if (cand?.id) {
-              printedEntries.push({
+              orderedPrinted[originalIndex] = {
                 labelId: cand.id,
                 queueItemId: queueItem.id
-              });
+              };
             }
           }
+        }
+
+        for (const entry of orderedRendered) {
+          if (entry) renderedEntries.push(entry);
+        }
+        for (const entry of orderedPrinted) {
+          if (entry) printedEntries.push(entry);
         }
       }
 
@@ -3481,7 +3573,10 @@ function App() {
         }
         return rendered;
       });
-      const pdfBytes = await create4x6PdfFromSources(sources);
+      const pdfBytes = await create4x6PdfFromSources(sources, {
+        concurrency: 2,
+        yieldBetweenPages: true
+      });
       if (isStale()) return;
       const filename = buildBatchPdfFilename(
         sourceFileName,

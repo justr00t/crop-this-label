@@ -196,6 +196,161 @@ test('PDF filename builders sanitize names for single and multi-label exports', 
   );
 });
 
+// Minimal valid 2x1 PNG so tests can distinguish page content order inside a generated PDF.
+const SAMPLE_PNG_2X1_BYTES = Uint8Array.from(
+  Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4//8/AwAI/AL+p5qgoAAAAABJRU5ErkJggg==',
+    'base64'
+  )
+);
+
+test('pipelined create4x6PdfFromSources overlaps encoding with bounded concurrency, preserves strict page order, and yields between pages', async () => {
+  const pngByIndex = [SAMPLE_PNG_BYTES, SAMPLE_PNG_2X1_BYTES, SAMPLE_PNG_BYTES, SAMPLE_PNG_2X1_BYTES];
+  const delaysMs = [35, 5, 25, 5]; // Index 1 and 3 resolve much faster than 0 and 2
+  const tempCanvases = [];
+  let activeCount = 0;
+  let peakActiveCount = 0;
+  let activeLiveCanvases = 0;
+  let peakLiveCanvases = 0;
+  let timerCallbacksDuringExport = 0;
+
+  const producers = pngByIndex.map((pngBytes, idx) => async () => {
+    activeCount += 1;
+    peakActiveCount = Math.max(peakActiveCount, activeCount);
+
+    const canvas = {
+      width: 1200,
+      height: 1800,
+      toBlob(callback, mimeType) {
+        assert.equal(mimeType, 'image/png');
+        activeLiveCanvases += 1;
+        peakLiveCanvases = Math.max(peakLiveCanvases, activeLiveCanvases);
+        setTimeout(() => {
+          activeLiveCanvases -= 1;
+          activeCount -= 1;
+          callback(new Blob([pngBytes], { type: 'image/png' }));
+        }, delaysMs[idx]);
+      }
+    };
+    tempCanvases.push(canvas);
+    return { canvas, clearAfterEmbed: true };
+  });
+
+  // Schedule a macrotask timer to verify yieldBetweenPages lets macrotasks run between pages
+  let keepPinging = true;
+  const ping = () => {
+    if (!keepPinging) return;
+    timerCallbacksDuringExport += 1;
+    setTimeout(ping, 0);
+  };
+  setTimeout(ping, 0);
+
+  let pdfBytes;
+  try {
+    pdfBytes = await create4x6PdfFromSources(producers, {
+      concurrency: 2,
+      yieldBetweenPages: true
+    });
+  } finally {
+    keepPinging = false;
+  }
+
+  assert.equal(peakActiveCount, 2, 'Should overlap up to concurrency=2 producers');
+  assert.ok(peakLiveCanvases <= 2, `Peak live canvases ${peakLiveCanvases} must not exceed concurrency=2`);
+  assert.ok(timerCallbacksDuringExport >= 1, 'yieldBetweenPages should allow event-loop macrotasks to run');
+
+  for (const canvas of tempCanvases) {
+    assert.equal(canvas.width, 0, 'Every temporary canvas must be cleared');
+    assert.equal(canvas.height, 0, 'Every temporary canvas must be cleared');
+  }
+
+  const parsed = await PDFDocument.load(pdfBytes);
+  assert.equal(parsed.getPageCount(), 4);
+
+  // Verify strict input index order by checking each page's embedded XObject image width (1, 2, 1, 2)
+  const embeddedWidths = [];
+  for (let i = 0; i < 4; i += 1) {
+    const page = parsed.getPage(i);
+    assert.deepEqual(page.getMediaBox(), { x: 0, y: 0, width: 288, height: 432 });
+    assert.deepEqual(page.getCropBox(), { x: 0, y: 0, width: 288, height: 432 });
+    const resources = page.node.Resources();
+    const xObject = resources.lookup(parsed.context.obj('XObject'));
+    const ref = xObject.entries()[0][1];
+    const imageStream = parsed.context.lookup(ref);
+    embeddedWidths.push(imageStream.dict.get(parsed.context.obj('Width')).asNumber());
+  }
+  assert.deepEqual(embeddedWidths, [1, 2, 1, 2], 'Embedded pages must match strict input order');
+});
+
+test('pipelined create4x6PdfFromSources clears all in-flight temporary canvases when one label fails', async () => {
+  const canvases = [];
+
+  const producers = [
+    async () => {
+      const canvas = {
+        width: 1200,
+        height: 1800,
+        toBlob(callback) {
+          setTimeout(() => callback(null), 10);
+        }
+      };
+      canvases.push(canvas);
+      return { canvas, clearAfterEmbed: true };
+    },
+    async () => {
+      const canvas = {
+        width: 1200,
+        height: 1800,
+        toBlob(callback) {
+          setTimeout(() => callback(new Blob([SAMPLE_PNG_BYTES], { type: 'image/png' })), 25);
+        }
+      };
+      canvases.push(canvas);
+      return { canvas, clearAfterEmbed: true };
+    },
+    async () => {
+      assert.fail('Producer 2 should not start after producer 0 fails');
+    }
+  ];
+
+  await assert.rejects(
+    () => create4x6PdfFromSources(producers, { concurrency: 2, yieldBetweenPages: true }),
+    /Failed to encode canvas to PNG/
+  );
+
+  assert.equal(canvases.length, 2);
+  for (const canvas of canvases) {
+    assert.equal(canvas.width, 0);
+    assert.equal(canvas.height, 0);
+  }
+});
+
+test('create4x6PdfFromSources embeds cached PNG Blobs directly and invokes onPngEncoded for canvases', async () => {
+  const cachedBlob = new Blob([SAMPLE_PNG_BYTES], { type: 'image/png' });
+  let encodedByteLength = 0;
+  const mockCanvas = createMockCanvas(SAMPLE_PNG_2X1_BYTES);
+
+  const pdfBytes = await create4x6PdfFromSources(
+    [
+      async () => cachedBlob,
+      async () => ({
+        canvas: mockCanvas,
+        clearAfterEmbed: true,
+        onPngEncoded(bytes) {
+          encodedByteLength = bytes.byteLength;
+        }
+      })
+    ],
+    { concurrency: 2, yieldBetweenPages: false }
+  );
+
+  const parsed = await PDFDocument.load(pdfBytes);
+  assert.equal(parsed.getPageCount(), 2);
+  assert.equal(encodedByteLength, SAMPLE_PNG_2X1_BYTES.byteLength);
+  assert.equal(mockCanvas.width, 0);
+  assert.equal(mockCanvas.height, 0);
+});
+
 test('App.jsx exposes PDF export actions, preserves PNG/Print actions, and avoids object/embed tags', () => {
   const appSource = fs.readFileSync(path.join(repoRoot, 'src/App.jsx'), 'utf8');
 
@@ -205,5 +360,9 @@ test('App.jsx exposes PDF export actions, preserves PNG/Print actions, and avoid
   assert.match(appSource, /Print 4×6 Label/);
   assert.match(appSource, /Generating PDF…/);
   assert.match(appSource, /sortDetections\(allDetections,\s*'page'\)/);
+  assert.match(
+    appSource,
+    /create4x6PdfFromSources\(\s*sources,\s*\{\s*concurrency:\s*2,\s*yieldBetweenPages:\s*true\s*\}\s*\)/
+  );
   assert.doesNotMatch(appSource, /<object\b|<embed\b/i);
 });

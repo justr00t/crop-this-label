@@ -71,66 +71,157 @@ async function resolveSourceToPngBytes(source) {
   throw new Error('Unsupported label source for PDF export.');
 }
 
+function yieldToEventLoop() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+async function producePngBytes(entry) {
+  let resolved = typeof entry === 'function' ? await entry() : entry;
+  let canvasToClear = null;
+  let onPngEncoded = null;
+
+  if (
+    resolved &&
+    typeof resolved === 'object' &&
+    'canvas' in resolved &&
+    resolved.canvas
+  ) {
+    if (resolved.clearAfterEmbed) {
+      canvasToClear = resolved.canvas;
+    }
+    if (typeof resolved.onPngEncoded === 'function') {
+      onPngEncoded = resolved.onPngEncoded;
+    }
+    resolved = resolved.canvas;
+  }
+
+  let pngBytes;
+  try {
+    pngBytes = await resolveSourceToPngBytes(resolved);
+  } finally {
+    if (canvasToClear) {
+      clearCanvas(canvasToClear);
+    }
+  }
+
+  if (pngBytes && pngBytes.byteLength > 0 && onPngEncoded) {
+    try {
+      onPngEncoded(pngBytes);
+    } catch {
+      // Cache population errors must never abort PDF export.
+    }
+  }
+
+  return pngBytes;
+}
+
+async function embedPngPage(pdfDoc, pngBytes) {
+  const embeddedPng = await pdfDoc.embedPng(pngBytes);
+  const page = pdfDoc.addPage([LABEL_PDF_WIDTH_PT, LABEL_PDF_HEIGHT_PT]);
+  page.setMediaBox(0, 0, LABEL_PDF_WIDTH_PT, LABEL_PDF_HEIGHT_PT);
+  page.setCropBox(0, 0, LABEL_PDF_WIDTH_PT, LABEL_PDF_HEIGHT_PT);
+  page.drawImage(embeddedPng, {
+    x: 0,
+    y: 0,
+    width: LABEL_PDF_WIDTH_PT,
+    height: LABEL_PDF_HEIGHT_PT
+  });
+}
+
 /**
  * Builds a calibrated 4x6 (288 x 432 pt) PDF from one or more label sources.
  *
  * Each entry in `sources` may be:
  * - an HTMLCanvasElement / OffscreenCanvas (typically 1200 x 1800 px)
  * - lossless PNG bytes (`Uint8Array`, `ArrayBuffer`, or `Blob`)
- * - an async producer `() => Promise<source | { canvas, clearAfterEmbed?: boolean } | null>`
- *   which is invoked sequentially so batch exports only hold one temporary canvas at a time.
+ * - an async producer `() => Promise<source | { canvas, clearAfterEmbed?: boolean, onPngEncoded?: (bytes: Uint8Array) => void } | null>`
+ *
+ * By default (`concurrency = 1`), producers are invoked strictly sequentially so batch
+ * exports only hold one temporary canvas at a time. When `concurrency > 1`, producers
+ * and PNG encoding run up to `concurrency` items ahead while embedding pages in strict
+ * input index order.
  *
  * Every page sets both MediaBox and CropBox to [0, 0, 288, 432].
  */
-export async function create4x6PdfFromSources(sources) {
+export async function create4x6PdfFromSources(
+  sources,
+  { concurrency = 1, yieldBetweenPages = false } = {}
+) {
   const list = Array.isArray(sources) ? sources : [];
   if (list.length === 0) {
     throw new Error('At least one label is required to create a PDF.');
   }
 
+  const maxConcurrency = Math.max(1, Math.floor(Number(concurrency) || 1));
   const pdfDoc = await PDFDocument.create();
   let pagesAdded = 0;
 
-  for (const entry of list) {
-    let resolved = typeof entry === 'function' ? await entry() : entry;
-    let canvasToClear = null;
-
-    if (
-      resolved &&
-      typeof resolved === 'object' &&
-      'canvas' in resolved &&
-      resolved.canvas
-    ) {
-      if (resolved.clearAfterEmbed) {
-        canvasToClear = resolved.canvas;
+  if (maxConcurrency === 1) {
+    for (let i = 0; i < list.length; i += 1) {
+      const pngBytes = await producePngBytes(list[i]);
+      if (!pngBytes || pngBytes.byteLength === 0) {
+        continue;
       }
-      resolved = resolved.canvas;
-    }
-
-    let pngBytes;
-    try {
-      pngBytes = await resolveSourceToPngBytes(resolved);
-    } finally {
-      if (canvasToClear) {
-        clearCanvas(canvasToClear);
+      await embedPngPage(pdfDoc, pngBytes);
+      pagesAdded += 1;
+      if (yieldBetweenPages && i < list.length - 1) {
+        await yieldToEventLoop();
       }
     }
+  } else {
+    const inFlight = new Map();
+    let nextToStart = 0;
+    let aborted = false;
 
-    if (!pngBytes || pngBytes.byteLength === 0) {
-      continue;
+    const launchNext = () => {
+      if (aborted || nextToStart >= list.length) return;
+      const idx = nextToStart;
+      nextToStart += 1;
+      const task = producePngBytes(list[idx]).then(
+        (value) => ({ ok: true, value }),
+        (error) => ({ ok: false, error })
+      );
+      inFlight.set(idx, task);
+    };
+
+    const initialCount = Math.min(maxConcurrency, list.length);
+    for (let k = 0; k < initialCount; k += 1) {
+      launchNext();
     }
 
-    const embeddedPng = await pdfDoc.embedPng(pngBytes);
-    const page = pdfDoc.addPage([LABEL_PDF_WIDTH_PT, LABEL_PDF_HEIGHT_PT]);
-    page.setMediaBox(0, 0, LABEL_PDF_WIDTH_PT, LABEL_PDF_HEIGHT_PT);
-    page.setCropBox(0, 0, LABEL_PDF_WIDTH_PT, LABEL_PDF_HEIGHT_PT);
-    page.drawImage(embeddedPng, {
-      x: 0,
-      y: 0,
-      width: LABEL_PDF_WIDTH_PT,
-      height: LABEL_PDF_HEIGHT_PT
-    });
-    pagesAdded += 1;
+    for (let i = 0; i < list.length; i += 1) {
+      const result = await inFlight.get(i);
+      inFlight.delete(i);
+
+      if (!result.ok) {
+        aborted = true;
+        await Promise.allSettled(inFlight.values());
+        inFlight.clear();
+        throw result.error;
+      }
+
+      // Start the next producer before awaiting embedPng so encoding overlaps with embedding.
+      launchNext();
+
+      const pngBytes = result.value;
+      if (!pngBytes || pngBytes.byteLength === 0) {
+        continue;
+      }
+
+      try {
+        await embedPngPage(pdfDoc, pngBytes);
+      } catch (embedErr) {
+        aborted = true;
+        await Promise.allSettled(inFlight.values());
+        inFlight.clear();
+        throw embedErr;
+      }
+
+      pagesAdded += 1;
+      if (yieldBetweenPages && i < list.length - 1) {
+        await yieldToEventLoop();
+      }
+    }
   }
 
   if (pagesAdded === 0) {
