@@ -1,4 +1,14 @@
-import { PDFDocument } from 'pdf-lib';
+let pdfLibPromise = null;
+
+function loadPdfLib() {
+  if (!pdfLibPromise) {
+    pdfLibPromise = import('pdf-lib').catch((err) => {
+      pdfLibPromise = null;
+      throw err;
+    });
+  }
+  return pdfLibPromise;
+}
 
 // Physical 4 in x 6 in thermal label page dimensions in PDF points (72 pt/in).
 // At 300 DPI, a 1200 x 1800 px canvas fills 288 x 432 pt with zero distortion.
@@ -88,6 +98,7 @@ export async function create4x6PdfFromSources(sources) {
     throw new Error('At least one label is required to create a PDF.');
   }
 
+  const { PDFDocument } = await loadPdfLib();
   const pdfDoc = await PDFDocument.create();
   let pagesAdded = 0;
 
