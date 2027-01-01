@@ -54,9 +54,9 @@ export function extractDetectionImageData(source, targetSize = DETECTION_SIZE) {
 }
 
 /**
- * Encodes a canvas to an object URL via asynchronous canvas.toBlob (no synchronous toDataURL).
+ * Encodes a canvas to a Blob via asynchronous canvas.toBlob (no synchronous toDataURL).
  */
-export function canvasToObjectUrl(canvas, mimeType = 'image/jpeg', quality = 0.85) {
+export function canvasToBlob(canvas, mimeType = 'image/jpeg', quality = 0.85) {
   return new Promise((resolve, reject) => {
     canvas.toBlob(
       (blob) => {
@@ -64,10 +64,22 @@ export function canvasToObjectUrl(canvas, mimeType = 'image/jpeg', quality = 0.8
           reject(new Error('Could not generate page preview thumbnail.'));
           return;
         }
-        resolve(URL.createObjectURL(blob));
+        resolve(blob);
       },
       mimeType,
       quality
     );
   });
+}
+
+/**
+ * Encodes a canvas to an object URL via asynchronous canvas.toBlob (no synchronous toDataURL).
+ */
+export async function canvasToObjectUrl(
+  canvas,
+  mimeType = 'image/jpeg',
+  quality = 0.85
+) {
+  const blob = await canvasToBlob(canvas, mimeType, quality);
+  return URL.createObjectURL(blob);
 }
