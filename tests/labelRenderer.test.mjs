@@ -219,3 +219,260 @@ test('applyThermalEnhancement preserves Original, boosts Crisp Barcode contrast,
   assert.deepEqual(Array.from(bw.data.slice(4, 8)), [0, 0, 0, 255]);
   assert.deepEqual(Array.from(bw.data.slice(8, 12)), [255, 255, 255, 255]);
 });
+
+function createReadbackMockCanvas() {
+  const calls = [];
+  const contextRequests = [];
+  const ctx = {
+    fillStyle: '',
+    fillRect(x, y, w, h) {
+      calls.push({ op: 'fillRect', fillStyle: this.fillStyle, args: [x, y, w, h] });
+    },
+    save() {
+      calls.push({ op: 'save' });
+    },
+    restore() {
+      calls.push({ op: 'restore' });
+    },
+    translate(x, y) {
+      calls.push({ op: 'translate', args: [x, y] });
+    },
+    rotate(rad) {
+      calls.push({ op: 'rotate', args: [rad] });
+    },
+    drawImage(...args) {
+      calls.push({ op: 'drawImage', args });
+    },
+    getImageData(x, y, w, h) {
+      calls.push({ op: 'getImageData', args: [x, y, w, h] });
+      return {
+        width: w,
+        height: h,
+        data: new Uint8ClampedArray(w * h * 4)
+      };
+    },
+    putImageData(imageData, x, y) {
+      calls.push({
+        op: 'putImageData',
+        args: [x, y, imageData.width, imageData.height]
+      });
+    }
+  };
+
+  return {
+    width: 0,
+    height: 0,
+    calls,
+    contextRequests,
+    getContext(kind, options) {
+      contextRequests.push({ kind, options });
+      assert.equal(kind, '2d');
+      return ctx;
+    }
+  };
+}
+
+test('renderCroppedLabelToCanvas requests willReadFrequently and scopes getImageData/putImageData to drawn bounds', () => {
+  const fakeSource = { naturalWidth: 2000, naturalHeight: 2000 };
+  const portraitCrop = { source: fakeSource, sx: 0, sy: 0, sw: 1200, sh: 1800 };
+
+  // 0 mm margin, Fill mode -> full 1200x1800 canvas
+  const canvas0 = createReadbackMockCanvas();
+  renderCroppedLabelToCanvas(canvas0, portraitCrop, {
+    fitMode: FIT_MODES.FILL,
+    marginMm: 0,
+    thermalPreset: THERMAL_PRESETS.CRISP
+  });
+  assert.deepEqual(canvas0.contextRequests, [
+    { kind: '2d', options: { willReadFrequently: true } }
+  ]);
+  assert.deepEqual(
+    canvas0.calls.find((c) => c.op === 'getImageData')?.args,
+    [0, 0, 1200, 1800]
+  );
+  assert.deepEqual(
+    canvas0.calls.find((c) => c.op === 'putImageData')?.args,
+    [0, 0, 1200, 1800]
+  );
+
+  // 2 mm margin (24 px), Fill mode -> [24, 24, 1152, 1752]
+  const canvas2 = createReadbackMockCanvas();
+  renderCroppedLabelToCanvas(canvas2, portraitCrop, {
+    fitMode: FIT_MODES.FILL,
+    marginMm: 2,
+    thermalPreset: THERMAL_PRESETS.CRISP
+  });
+  assert.deepEqual(
+    canvas2.calls.find((c) => c.op === 'getImageData')?.args,
+    [24, 24, 1152, 1752]
+  );
+  assert.deepEqual(
+    canvas2.calls.find((c) => c.op === 'putImageData')?.args,
+    [24, 24, 1152, 1752]
+  );
+
+  // 4 mm margin (47 px), Fill mode -> [47, 47, 1106, 1706]
+  const canvas4 = createReadbackMockCanvas();
+  renderCroppedLabelToCanvas(canvas4, portraitCrop, {
+    fitMode: FIT_MODES.FILL,
+    marginMm: 4,
+    thermalPreset: THERMAL_PRESETS.THRESHOLD
+  });
+  assert.deepEqual(
+    canvas4.calls.find((c) => c.op === 'getImageData')?.args,
+    [47, 47, 1106, 1706]
+  );
+  assert.deepEqual(
+    canvas4.calls.find((c) => c.op === 'putImageData')?.args,
+    [47, 47, 1106, 1706]
+  );
+
+  // Wide crop auto-rotated 90° in Fit mode with 0 mm margin -> letterboxed [150, 0, 900, 1800]
+  const wideCrop = { source: fakeSource, sx: 0, sy: 0, sw: 1600, sh: 800 };
+  const canvasWideFit = createReadbackMockCanvas();
+  renderCroppedLabelToCanvas(canvasWideFit, wideCrop, {
+    fitMode: FIT_MODES.FIT,
+    marginMm: 0,
+    thermalPreset: THERMAL_PRESETS.CRISP
+  });
+  assert.deepEqual(
+    canvasWideFit.calls.find((c) => c.op === 'getImageData')?.args,
+    [150, 0, 900, 1800]
+  );
+  assert.deepEqual(
+    canvasWideFit.calls.find((c) => c.op === 'putImageData')?.args,
+    [150, 0, 900, 1800]
+  );
+
+  // Wide crop auto-rotated 90° in Fit mode with 4 mm margin -> fractional halfW (426.5) floors origin and ceils opposite edge
+  const canvasWideFit4 = createReadbackMockCanvas();
+  renderCroppedLabelToCanvas(canvasWideFit4, wideCrop, {
+    fitMode: FIT_MODES.FIT,
+    marginMm: 4,
+    thermalPreset: THERMAL_PRESETS.CRISP
+  });
+  assert.deepEqual(
+    canvasWideFit4.calls.find((c) => c.op === 'getImageData')?.args,
+    [173, 47, 854, 1706]
+  );
+  assert.deepEqual(
+    canvasWideFit4.calls.find((c) => c.op === 'putImageData')?.args,
+    [173, 47, 854, 1706]
+  );
+
+  // Non-quarter-turn rotation clamps bounding box to canvas bounds
+  const canvas45 = createReadbackMockCanvas();
+  renderCroppedLabelToCanvas(canvas45, portraitCrop, {
+    rotationDeg: 45,
+    fitMode: FIT_MODES.FILL,
+    marginMm: 0,
+    thermalPreset: THERMAL_PRESETS.CRISP
+  });
+  assert.deepEqual(
+    canvas45.calls.find((c) => c.op === 'getImageData')?.args,
+    [0, 0, 1200, 1800]
+  );
+
+  // Original preset skips getImageData/putImageData altogether
+  const canvasOrig = createReadbackMockCanvas();
+  renderCroppedLabelToCanvas(canvasOrig, portraitCrop, {
+    fitMode: FIT_MODES.FIT,
+    marginMm: 4,
+    thermalPreset: THERMAL_PRESETS.ORIGINAL
+  });
+  assert.equal(canvasOrig.calls.find((c) => c.op === 'getImageData'), undefined);
+  assert.equal(canvasOrig.calls.find((c) => c.op === 'putImageData'), undefined);
+});
+
+test('applyThermalEnhancement LUT matches reference formula accurately and supports unaligned buffer fallback', () => {
+  const refCrisp = (r, g, b) => {
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    if (lum <= 85) return 0;
+    if (lum >= 210) return 255;
+    const t = (lum - 85) / 125;
+    const curved = t < 0.5 ? 2 * t * t : 1 - 2 * (1 - t) * (1 - t);
+    return Math.round(curved * 255);
+  };
+  const refThreshold = (r, g, b) => {
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    return lum < 172 ? 0 : 255;
+  };
+
+  // Exhaustive 0..255 grayscale sweep: exact match for both threshold and crisp
+  const grayCrisp = new Uint8ClampedArray(256 * 4);
+  const grayThreshold = new Uint8ClampedArray(256 * 4);
+  for (let v = 0; v < 256; v += 1) {
+    const idx = v * 4;
+    grayCrisp[idx] = v;
+    grayCrisp[idx + 1] = v;
+    grayCrisp[idx + 2] = v;
+    grayCrisp[idx + 3] = 128;
+    grayThreshold[idx] = v;
+    grayThreshold[idx + 1] = v;
+    grayThreshold[idx + 2] = v;
+    grayThreshold[idx + 3] = 128;
+  }
+
+  applyThermalEnhancement({ data: grayCrisp }, THERMAL_PRESETS.CRISP);
+  applyThermalEnhancement({ data: grayThreshold }, THERMAL_PRESETS.THRESHOLD);
+
+  for (let v = 0; v < 256; v += 1) {
+    const idx = v * 4;
+    const expectedCrisp = refCrisp(v, v, v);
+    const expectedThreshold = refThreshold(v, v, v);
+    assert.deepEqual(
+      Array.from(grayCrisp.slice(idx, idx + 4)),
+      [expectedCrisp, expectedCrisp, expectedCrisp, 255]
+    );
+    assert.deepEqual(
+      Array.from(grayThreshold.slice(idx, idx + 4)),
+      [expectedThreshold, expectedThreshold, expectedThreshold, 255]
+    );
+  }
+
+  // Near-gray / color samples stay within <= 2 channel units in crisp mode
+  const colorSamples = [
+    [40, 45, 50],
+    [120, 122, 118],
+    [147, 148, 146],
+    [175, 173, 176],
+    [225, 220, 215]
+  ];
+  const colorBuf = new Uint8ClampedArray(colorSamples.length * 4);
+  colorSamples.forEach(([r, g, b], p) => {
+    colorBuf[p * 4] = r;
+    colorBuf[p * 4 + 1] = g;
+    colorBuf[p * 4 + 2] = b;
+    colorBuf[p * 4 + 3] = 255;
+  });
+  applyThermalEnhancement({ data: colorBuf }, THERMAL_PRESETS.CRISP);
+  colorSamples.forEach(([r, g, b], p) => {
+    const expected = refCrisp(r, g, b);
+    assert.ok(
+      Math.abs(colorBuf[p * 4] - expected) <= 2,
+      `crisp channel diff exceeded 2 for [${r},${g},${b}]: got ${colorBuf[p * 4]}, expected ${expected}`
+    );
+    assert.equal(colorBuf[p * 4], colorBuf[p * 4 + 1]);
+    assert.equal(colorBuf[p * 4 + 1], colorBuf[p * 4 + 2]);
+    assert.equal(colorBuf[p * 4 + 3], 255);
+  });
+
+  // Unaligned byteOffset fallback matches aligned Uint32Array path identically
+  const seedPixels = [40, 45, 50, 200, 140, 142, 138, 180, 225, 220, 215, 255];
+  for (const preset of [THERMAL_PRESETS.CRISP, THERMAL_PRESETS.THRESHOLD]) {
+    const aligned = new Uint8ClampedArray(seedPixels);
+    applyThermalEnhancement({ data: aligned }, preset);
+
+    const backing = new ArrayBuffer(seedPixels.length + 3);
+    const unaligned = new Uint8ClampedArray(backing, 1, seedPixels.length);
+    unaligned.set(seedPixels);
+    applyThermalEnhancement({ data: unaligned }, preset);
+
+    assert.deepEqual(Array.from(unaligned), Array.from(aligned));
+  }
+
+  // Non-multiple-of-4 byteLength processes full pixels and leaves trailing bytes intact
+  const oddLen = new Uint8ClampedArray([40, 45, 50, 128, 225, 220, 215, 128, 77, 88]);
+  applyThermalEnhancement({ data: oddLen }, THERMAL_PRESETS.THRESHOLD);
+  assert.deepEqual(Array.from(oddLen), [0, 0, 0, 255, 255, 255, 255, 255, 77, 88]);
+});
