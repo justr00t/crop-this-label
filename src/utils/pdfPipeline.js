@@ -1,4 +1,5 @@
 export const DETECTION_SIZE = 640;
+export const LETTERBOX_FILL_COLOR = 'rgb(114, 114, 114)';
 export const MODAL_STAGE_MAX_HEIGHT = 520;
 export const MODAL_PREVIEW_MIN_SCALE = 1.5;
 export const MODAL_PREVIEW_MAX_SCALE = 2.0;
@@ -126,8 +127,44 @@ export function mapBoundingBoxToFullRes(
 }
 
 /**
+ * Computes aspect-preserving Ultralytics letterbox parameters to center a
+ * sourceWidth x sourceHeight image inside a targetSize x targetSize canvas.
+ */
+export function computeLetterboxTransform(
+  sourceWidth,
+  sourceHeight,
+  targetSize = DETECTION_SIZE
+) {
+  const safeTarget = targetSize > 0 ? targetSize : DETECTION_SIZE;
+  if (!sourceWidth || !sourceHeight || sourceWidth <= 0 || sourceHeight <= 0) {
+    return {
+      scale: 1,
+      drawWidth: safeTarget,
+      drawHeight: safeTarget,
+      padX: 0,
+      padY: 0,
+      targetSize: safeTarget
+    };
+  }
+  const scale = Math.min(safeTarget / sourceWidth, safeTarget / sourceHeight);
+  const drawWidth = sourceWidth * scale;
+  const drawHeight = sourceHeight * scale;
+  const padX = (safeTarget - drawWidth) / 2;
+  const padY = (safeTarget - drawHeight) / 2;
+  return {
+    scale,
+    drawWidth,
+    drawHeight,
+    padX,
+    padY,
+    targetSize: safeTarget
+  };
+}
+
+/**
  * Draws an HTMLCanvasElement or HTMLImageElement onto a DETECTION_SIZE x DETECTION_SIZE
- * canvas and extracts its RGBA ImageData (1,638,400 bytes at 640x640).
+ * canvas with Ultralytics aspect-preserving letterbox padding (rgb(114, 114, 114))
+ * and extracts its RGBA ImageData (1,638,400 bytes at 640x640) alongside letterbox metadata.
  */
 export function extractDetectionImageData(source, targetSize = DETECTION_SIZE) {
   const canvas = document.createElement('canvas');
@@ -138,10 +175,21 @@ export function extractDetectionImageData(source, targetSize = DETECTION_SIZE) {
     if (!ctx) {
       throw new Error('Could not acquire 2D canvas context.');
     }
-    ctx.fillStyle = 'white';
+    const sourceWidth = source?.naturalWidth || source?.width || targetSize;
+    const sourceHeight = source?.naturalHeight || source?.height || targetSize;
+    const { scale, drawWidth, drawHeight, padX, padY } = computeLetterboxTransform(
+      sourceWidth,
+      sourceHeight,
+      targetSize
+    );
+    ctx.fillStyle = LETTERBOX_FILL_COLOR;
     ctx.fillRect(0, 0, targetSize, targetSize);
-    ctx.drawImage(source, 0, 0, targetSize, targetSize);
-    return ctx.getImageData(0, 0, targetSize, targetSize);
+    ctx.drawImage(source, padX, padY, drawWidth, drawHeight);
+    const imageData = ctx.getImageData(0, 0, targetSize, targetSize);
+    return {
+      imageData,
+      letterbox: { scale, padX, padY, targetSize }
+    };
   } finally {
     canvas.width = 0;
     canvas.height = 0;

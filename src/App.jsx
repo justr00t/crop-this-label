@@ -2065,7 +2065,8 @@ function App() {
       runId,
       sourceType,
       queueItemId,
-      itemFileName
+      itemFileName,
+      letterbox = null
     ) => {
       if (activeRunIdRef.current !== runId) {
         throw createAbortError();
@@ -2112,6 +2113,7 @@ function App() {
             height: imageData.height,
             sourceWidth,
             sourceHeight,
+            letterbox,
             pageIndex
           },
           [imageData.data.buffer]
@@ -2146,8 +2148,12 @@ function App() {
           bucket.sourceImage = img;
 
           let imageData;
+          let letterbox;
           try {
-            imageData = extractDetectionImageData(img, DETECTION_SIZE);
+            ({ imageData, letterbox } = extractDetectionImageData(
+              img,
+              DETECTION_SIZE
+            ));
           } catch (err) {
             reject(err);
             return;
@@ -2161,7 +2167,8 @@ function App() {
             runId,
             'image',
             queueItemId,
-            itemFileName
+            itemFileName,
+            letterbox
           )
             .then(resolve)
             .catch(reject);
@@ -2203,6 +2210,7 @@ function App() {
 
         const renderCanvas = document.createElement('canvas');
         let imageData;
+        let letterbox;
         try {
           renderCanvas.width = detWidth;
           renderCanvas.height = detHeight;
@@ -2215,7 +2223,10 @@ function App() {
           await page.render({ canvasContext: context, viewport }).promise;
           if (activeRunIdRef.current !== runId) throw createAbortError();
 
-          imageData = extractDetectionImageData(renderCanvas, DETECTION_SIZE);
+          ({ imageData, letterbox } = extractDetectionImageData(
+            renderCanvas,
+            DETECTION_SIZE
+          ));
         } catch (err) {
           renderCanvas.width = 0;
           renderCanvas.height = 0;
@@ -2237,7 +2248,8 @@ function App() {
           runId,
           'pdf',
           queueItemId,
-          itemFileName
+          itemFileName,
+          letterbox
         ).catch((err) => {
           if (err?.name === 'AbortError' || activeRunIdRef.current !== runId) {
             throw createAbortError();
