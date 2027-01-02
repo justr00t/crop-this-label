@@ -79,7 +79,7 @@ import {
   getBatchProgressSummary
 } from './utils/batchWorkflow';
 import {
-  create4x6PdfFromSources,
+  createPdfFromSources,
   triggerPdfDownload,
   clearCanvas
 } from './utils/pdfExport';
@@ -1217,7 +1217,17 @@ function App() {
   );
 
   const composeSheetDetectionsToCanvas = useCallback(
-    async (targetCanvas, preset, sheetDetections, showGuides, isStale) => {
+    async (
+      targetCanvas,
+      preset,
+      sheetDetections,
+      showGuides,
+      isStale,
+      {
+        marginMm = marginMmRef.current,
+        thermalPreset = thermalPresetRef.current
+      } = {}
+    ) => {
       const ctx = initPresetSheetCanvas(targetCanvas, preset);
       if (!ctx) return false;
 
@@ -1244,7 +1254,10 @@ function App() {
             : queueItem?.labelStateById?.[cand.id]?.rotationDeg ??
               labelStateByIdRef.current[cand.id]?.rotationDeg ??
               defaultRotationDegRef.current;
-        drawLabelInSheetSlot(ctx, preset, slotIdx, cropSpec, savedRot);
+        drawLabelInSheetSlot(ctx, preset, slotIdx, cropSpec, savedRot, {
+          marginMm,
+          thermalPreset
+        });
       }
 
       if (showGuides) {
@@ -1314,6 +1327,8 @@ function App() {
           presetId: currentPreset.id,
           placement: 'auto',
           showCutGuides: showCutGuidesRef.current,
+          marginMm: margin,
+          thermalPreset: preset,
           slots: resolveAutoPackSheetSlots(chunk, savedRotationDeg)
         });
         if (
@@ -1336,7 +1351,8 @@ function App() {
           currentPreset,
           chunk,
           showCutGuidesRef.current,
-          isStale
+          isStale,
+          { marginMm: margin, thermalPreset: preset }
         )
           .then((ok) => {
             if (!ok || isStale()) return;
@@ -1352,6 +1368,8 @@ function App() {
             presetId: currentPreset.id,
             placement: 'single',
             showCutGuides: showCutGuidesRef.current,
+            marginMm: margin,
+            thermalPreset: preset,
             slots: [
               {
                 slotIndex: selectedSlotRef.current,
@@ -1385,7 +1403,12 @@ function App() {
                 rotationDeg: savedRotationDeg
               }
             ],
-            { showCutGuides: showCutGuidesRef.current }
+            {
+              fitMode: mode,
+              marginMm: margin,
+              thermalPreset: preset,
+              showCutGuides: showCutGuidesRef.current
+            }
           )
         : renderCroppedLabelToCanvas(canvas, cropSpec, {
             rotationDeg: savedRotationDeg,
@@ -3016,6 +3039,8 @@ function App() {
           presetId: targetPreset.id,
           placement: 'auto',
           showCutGuides: nextShowCutGuides,
+          marginMm: nextMarginMm,
+          thermalPreset: nextThermalPreset,
           slots: resolveAutoPackSheetSlots(chunk, nextRotation)
         });
         if (
@@ -3038,7 +3063,8 @@ function App() {
           targetPreset,
           chunk,
           nextShowCutGuides,
-          isStale
+          isStale,
+          { marginMm: nextMarginMm, thermalPreset: nextThermalPreset }
         )
           .then((ok) => {
             if (!ok || isStale()) return;
@@ -3053,6 +3079,8 @@ function App() {
             presetId: targetPreset.id,
             placement: 'single',
             showCutGuides: nextShowCutGuides,
+            marginMm: nextMarginMm,
+            thermalPreset: nextThermalPreset,
             slots: [
               {
                 slotIndex: nextSlot,
@@ -3093,7 +3121,12 @@ function App() {
                   rotationDeg: nextRotation
                 }
               ],
-              { showCutGuides: nextShowCutGuides }
+              {
+                fitMode: nextFitMode,
+                marginMm: nextMarginMm,
+                thermalPreset: nextThermalPreset,
+                showCutGuides: nextShowCutGuides
+              }
             )
           : renderCroppedLabelToCanvas(canvas, cropSpec, {
               rotationDeg: nextRotation,
@@ -3861,12 +3894,16 @@ function App() {
       !isMountedRef.current;
     setIsPdfExporting(true);
     try {
+      const currentPreset = getPresetById(presetIdRef.current);
       const exported = await ensureActivePngExport({
         runId,
         version: renderVersion
       });
       if (!exported || isStale()) return;
-      const pdfBytes = await create4x6PdfFromSources([exported.blob]);
+      const pdfBytes = await createPdfFromSources([exported.blob], {
+        widthPt: currentPreset.widthPt,
+        heightPt: currentPreset.heightPt
+      });
       if (isStale()) return;
       const filename = buildLabelPdfFilename(
         sourceFileName,
@@ -3918,28 +3955,80 @@ function App() {
       activeRunIdRef.current !== runId || !isMountedRef.current;
     setIsPdfExporting(true);
     try {
+      const currentPreset = getPresetById(presetIdRef.current);
+      const isSheet = isSheetPreset(currentPreset);
       const exportedEntries = [];
-      const sources = targetEntries.map(({ queueItem, detection: cand }) => async () => {
-        if (isStale()) return null;
-        const savedRot =
-          queueItem?.labelStateById?.[cand.id]?.rotationDeg ??
-          defaultRotationDegRef.current;
-        const rendered = await renderDetectionToOffscreenCanvas(
-          cand,
-          savedRot,
-          isStale,
-          queueItem?.id || activeQueueIdRef.current
+      let sources;
+
+      if (isSheet) {
+        const sheetSourceDetections = targetEntries.map(({ queueItem, detection }) => ({
+          ...detection,
+          queueItemId: queueItem?.id || activeQueueIdRef.current
+        }));
+        const sheets = packDetectionsIntoSheets(
+          sheetSourceDetections,
+          currentPreset.slots
         );
-        if (rendered && cand.id) {
-          exportedEntries.push({
-            labelId: cand.id,
-            queueItemId: queueItem?.id || activeQueueIdRef.current
-          });
-        }
-        return rendered;
-      });
-      const pdfBytes = await create4x6PdfFromSources(sources, {
-        concurrency: 2,
+        const showGuides = showCutGuidesRef.current;
+        const activeMargin = marginMmRef.current;
+        const activeThermal = thermalPresetRef.current;
+
+        sources = sheets.map((chunk) => async () => {
+          if (isStale()) return null;
+          const tempCanvas = document.createElement('canvas');
+          try {
+            const drawn = await composeSheetDetectionsToCanvas(
+              tempCanvas,
+              currentPreset,
+              chunk,
+              showGuides,
+              isStale,
+              { marginMm: activeMargin, thermalPreset: activeThermal }
+            );
+            if (!drawn || isStale()) {
+              clearCanvas(tempCanvas);
+              return null;
+            }
+            for (const cand of chunk) {
+              if (cand?.id) {
+                exportedEntries.push({
+                  labelId: cand.id,
+                  queueItemId: cand.queueItemId
+                });
+              }
+            }
+            return { canvas: tempCanvas, clearAfterEmbed: true };
+          } catch (err) {
+            clearCanvas(tempCanvas);
+            throw err;
+          }
+        });
+      } else {
+        sources = targetEntries.map(({ queueItem, detection: cand }) => async () => {
+          if (isStale()) return null;
+          const savedRot =
+            queueItem?.labelStateById?.[cand.id]?.rotationDeg ??
+            defaultRotationDegRef.current;
+          const rendered = await renderDetectionToOffscreenCanvas(
+            cand,
+            savedRot,
+            isStale,
+            queueItem?.id || activeQueueIdRef.current
+          );
+          if (rendered && cand.id) {
+            exportedEntries.push({
+              labelId: cand.id,
+              queueItemId: queueItem?.id || activeQueueIdRef.current
+            });
+          }
+          return rendered;
+        });
+      }
+
+      const pdfBytes = await createPdfFromSources(sources, {
+        widthPt: currentPreset.widthPt,
+        heightPt: currentPreset.heightPt,
+        concurrency: isSheet ? 1 : 2,
         yieldBetweenPages: true
       });
       if (isStale()) return;

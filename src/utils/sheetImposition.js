@@ -1,5 +1,8 @@
 import {
   FIT_MODES,
+  THERMAL_PRESETS,
+  applyThermalEnhancementToRegion,
+  marginMmToPixels,
   normalizeRotationDeg,
   renderCroppedLabelToCanvas,
   resolveAutoOrientation
@@ -174,7 +177,7 @@ export function initPresetSheetCanvas(canvas, preset) {
   if (!isWithinCanvasGuardrails(preset.widthPx, preset.heightPx)) {
     return null;
   }
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return null;
 
   canvas.width = preset.widthPx;
@@ -185,26 +188,64 @@ export function initPresetSheetCanvas(canvas, preset) {
 }
 
 /**
- * Draws a single cropped label into a specific slot of an initialized sheet canvas.
+ * Insets a sheet slot's safe rectangle by a quiet-zone margin in millimeters (at 300 DPI),
+ * clamped to at most 1/4 of the smaller slot dimension so the printable box never collapses.
  */
-export function drawLabelInSheetSlot(ctx, preset, slotIndex, cropSpec, rotationDeg = 0) {
+export function insetSlotRectByMargin(slotRect, marginMm = 0) {
+  if (!slotRect) return null;
+  const rawMarginPx = marginMmToPixels(marginMm);
+  const maxMarginPx = Math.floor(Math.min(slotRect.safeW, slotRect.safeH) / 4);
+  const marginPx = Math.min(rawMarginPx, Math.max(0, maxMarginPx));
+  const safeX = slotRect.safeX + marginPx;
+  const safeY = slotRect.safeY + marginPx;
+  const safeW = Math.max(1, slotRect.safeW - marginPx * 2);
+  const safeH = Math.max(1, slotRect.safeH - marginPx * 2);
+
+  return {
+    ...slotRect,
+    safeX,
+    safeY,
+    safeW,
+    safeH,
+    marginPx,
+    centerX: safeX + safeW / 2,
+    centerY: safeY + safeH / 2
+  };
+}
+
+/**
+ * Draws a single cropped label into a specific slot of an initialized sheet canvas,
+ * applying optional quiet-zone margin padding and slot-scoped thermal enhancement
+ * strictly inside the slot safe rect before cut guides are drawn.
+ */
+export function drawLabelInSheetSlot(
+  ctx,
+  preset,
+  slotIndex,
+  cropSpec,
+  rotationDeg = 0,
+  {
+    marginMm = 0,
+    thermalPreset = THERMAL_PRESETS.ORIGINAL
+  } = {}
+) {
   if (!ctx || !preset || !cropSpec || !cropSpec.source) return null;
   const slots = computeSheetSlotRects(preset);
   const clampedIdx = Math.max(0, Math.min(slots.length - 1, Math.floor(slotIndex || 0)));
   const slot = slots[clampedIdx];
   if (!slot) return null;
 
+  const insetSlot = insetSlotRectByMargin(slot, marginMm);
   const { source, sx, sy, sw, sh } = cropSpec;
   const placement = computeSlotLabelPlacement(
     { sw, sh, rotationDeg },
-    slot,
-    { slotOrientation: preset.slotOrientation }
+    insetSlot
   );
 
   ctx.save();
   if (typeof ctx.beginPath === 'function' && typeof ctx.rect === 'function' && typeof ctx.clip === 'function') {
     ctx.beginPath();
-    ctx.rect(slot.safeX, slot.safeY, slot.safeW, slot.safeH);
+    ctx.rect(insetSlot.safeX, insetSlot.safeY, insetSlot.safeW, insetSlot.safeH);
     ctx.clip();
   }
   ctx.translate(placement.centerX, placement.centerY);
@@ -224,7 +265,22 @@ export function drawLabelInSheetSlot(ctx, preset, slotIndex, cropSpec, rotationD
   );
   ctx.restore();
 
-  return placement;
+  applyThermalEnhancementToRegion(ctx, thermalPreset, {
+    drawW: placement.drawW,
+    drawH: placement.drawH,
+    totalRotation: placement.totalRotation,
+    centerX: placement.centerX,
+    centerY: placement.centerY,
+    boundsX: insetSlot.safeX,
+    boundsY: insetSlot.safeY,
+    boundsWidth: insetSlot.safeW,
+    boundsHeight: insetSlot.safeH
+  });
+
+  return {
+    ...placement,
+    marginPx: insetSlot.marginPx
+  };
 }
 
 /**
@@ -258,7 +314,12 @@ export function renderPresetToCanvas(
   canvas,
   preset,
   entries,
-  { fitMode = FIT_MODES.FIT, showCutGuides = true } = {}
+  {
+    fitMode = FIT_MODES.FIT,
+    marginMm = 0,
+    thermalPreset = THERMAL_PRESETS.ORIGINAL,
+    showCutGuides = true
+  } = {}
 ) {
   if (!canvas || !preset || !Array.isArray(entries) || entries.length === 0) {
     return null;
@@ -273,6 +334,8 @@ export function renderPresetToCanvas(
     return renderCroppedLabelToCanvas(canvas, primary.cropSpec, {
       rotationDeg: primary.rotationDeg || 0,
       fitMode,
+      marginMm,
+      thermalPreset,
       targetWidth: preset.widthPx,
       targetHeight: preset.heightPx
     });
@@ -289,7 +352,8 @@ export function renderPresetToCanvas(
       preset,
       entry.slotIndex ?? 0,
       entry.cropSpec,
-      entry.rotationDeg || 0
+      entry.rotationDeg || 0,
+      { marginMm, thermalPreset }
     );
     if (placement) {
       placements.push(placement);

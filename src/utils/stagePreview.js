@@ -1,16 +1,19 @@
-import { normalizeRotationDeg } from './labelRenderer.js';
+import { THERMAL_PRESETS, normalizeRotationDeg } from './labelRenderer.js';
 
 const DEFAULT_FALLBACK_PREVIEW_WIDTH = 340;
 
 /**
  * Builds a deterministic composition key for a desktop sheet render.
- * Covers preset ID, placement mode, cut-guide visibility, and each slot's
- * slotIndex, queueItemId, detectionId, and normalized rotation.
+ * Covers preset ID, placement mode, cut-guide visibility, quiet-zone margin,
+ * thermal enhancement preset, and each slot's slotIndex, queueItemId,
+ * detectionId, and normalized rotation.
  */
 export function buildSheetCompositionSignature({
   presetId = '',
   placement = 'single',
   showCutGuides = false,
+  marginMm = 0,
+  thermalPreset = THERMAL_PRESETS.ORIGINAL,
   slots = []
 } = {}) {
   const normalizedSlots = Array.isArray(slots)
@@ -25,10 +28,15 @@ export function buildSheetCompositionSignature({
         })
     : [];
 
+  const normalizedMargin = Number.isFinite(Number(marginMm)) ? Number(marginMm) : 0;
+  const normalizedThermal = String(thermalPreset || THERMAL_PRESETS.ORIGINAL);
+
   return [
     String(presetId || ''),
     String(placement || 'single'),
     showCutGuides ? 'guides:1' : 'guides:0',
+    `margin:${normalizedMargin}`,
+    `thermal:${normalizedThermal}`,
     normalizedSlots.join('|')
   ].join('::');
 }

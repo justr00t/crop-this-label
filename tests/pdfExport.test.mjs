@@ -10,9 +10,12 @@ import {
   LABEL_PDF_HEIGHT_PT,
   clearCanvas,
   canvasToPngBytes,
+  createPdfFromSources,
   create4x6PdfFromSources,
   triggerPdfDownload
 } from '../src/utils/pdfExport.js';
+import { LABEL_PRESETS, getPresetById } from '../src/utils/labelPresets.js';
+import { packDetectionsIntoSheets } from '../src/utils/sheetImposition.js';
 import {
   buildLabelPdfFilename,
   buildBatchPdfFilename
@@ -351,6 +354,98 @@ test('create4x6PdfFromSources embeds cached PNG Blobs directly and invokes onPng
   assert.equal(mockCanvas.height, 0);
 });
 
+test('createPdfFromSources produces exact MediaBox, CropBox, and page size for all 8 presets', async () => {
+  const expectedByPresetId = {
+    '4x6': { widthPt: 288, heightPt: 432 },
+    '4x6.75': { widthPt: 288, heightPt: 486 },
+    '4x4': { widthPt: 288, heightPt: 288 },
+    a6: { widthPt: 283.46, heightPt: 425.2 },
+    'letter-2up': { widthPt: 612, heightPt: 792 },
+    'letter-4up': { widthPt: 612, heightPt: 792 },
+    'a4-2up': { widthPt: 595.28, heightPt: 841.89 },
+    'a4-4up': { widthPt: 595.28, heightPt: 841.89 }
+  };
+
+  assert.equal(LABEL_PRESETS.length, 8);
+
+  for (const preset of LABEL_PRESETS) {
+    const expected = expectedByPresetId[preset.id];
+    assert.ok(expected, `Missing expected point dimensions for ${preset.id}`);
+    assert.equal(preset.widthPt, expected.widthPt);
+    assert.equal(preset.heightPt, expected.heightPt);
+
+    const mockCanvas = createMockCanvas(SAMPLE_PNG_BYTES, preset.widthPx, preset.heightPx);
+    const pdfBytes = await createPdfFromSources([mockCanvas], {
+      widthPt: preset.widthPt,
+      heightPt: preset.heightPt
+    });
+
+    const parsed = await PDFDocument.load(pdfBytes);
+    assert.equal(parsed.getPageCount(), 1);
+    const page = parsed.getPage(0);
+
+    const mediaBox = page.getMediaBox();
+    const cropBox = page.getCropBox();
+    const size = page.getSize();
+
+    assert.equal(mediaBox.x, 0);
+    assert.equal(mediaBox.y, 0);
+    assert.ok(Math.abs(mediaBox.width - expected.widthPt) < 1e-4, `${preset.id} MediaBox width`);
+    assert.ok(Math.abs(mediaBox.height - expected.heightPt) < 1e-4, `${preset.id} MediaBox height`);
+    assert.ok(Math.abs(cropBox.width - expected.widthPt) < 1e-4, `${preset.id} CropBox width`);
+    assert.ok(Math.abs(cropBox.height - expected.heightPt) < 1e-4, `${preset.id} CropBox height`);
+    assert.ok(Math.abs(size.width - expected.widthPt) < 1e-4, `${preset.id} page width`);
+    assert.ok(Math.abs(size.height - expected.heightPt) < 1e-4, `${preset.id} page height`);
+
+    // Zero aspect distortion relative to calibrated 300 DPI preset canvas
+    const canvasAspect = preset.widthPx / preset.heightPx;
+    const pdfAspect = mediaBox.width / mediaBox.height;
+    assert.ok(
+      Math.abs(pdfAspect - canvasAspect) / canvasAspect < 0.002,
+      `${preset.id} PDF aspect ${pdfAspect} drifted from canvas aspect ${canvasAspect}`
+    );
+  }
+});
+
+test('batch PDF export on 2-up and 4-up sheet presets packs labels per page at Letter/A4 dimensions and clears temporary canvases sequentially', async () => {
+  for (const presetId of ['letter-2up', 'a4-4up']) {
+    const preset = getPresetById(presetId);
+    const detections = [{ id: 'd1' }, { id: 'd2' }, { id: 'd3' }, { id: 'd4' }, { id: 'd5' }];
+    const sheets = packDetectionsIntoSheets(detections, preset.slots);
+    const tempCanvases = [];
+
+    const producers = sheets.map(() => async () => {
+      for (const prev of tempCanvases) {
+        assert.equal(prev.width, 0, 'Previous sheet temp canvas width must be cleared');
+        assert.equal(prev.height, 0, 'Previous sheet temp canvas height must be cleared');
+      }
+      const canvas = createMockCanvas(SAMPLE_PNG_BYTES, preset.widthPx, preset.heightPx);
+      tempCanvases.push(canvas);
+      return { canvas, clearAfterEmbed: true };
+    });
+
+    const pdfBytes = await createPdfFromSources(producers, {
+      widthPt: preset.widthPt,
+      heightPt: preset.heightPt,
+      concurrency: 1,
+      yieldBetweenPages: true
+    });
+
+    const parsed = await PDFDocument.load(pdfBytes);
+    assert.equal(parsed.getPageCount(), sheets.length);
+
+    for (let i = 0; i < sheets.length; i += 1) {
+      const page = parsed.getPage(i);
+      assert.ok(Math.abs(page.getMediaBox().width - preset.widthPt) < 1e-4);
+      assert.ok(Math.abs(page.getMediaBox().height - preset.heightPt) < 1e-4);
+      assert.ok(Math.abs(page.getCropBox().width - preset.widthPt) < 1e-4);
+      assert.ok(Math.abs(page.getCropBox().height - preset.heightPt) < 1e-4);
+      assert.equal(tempCanvases[i].width, 0);
+      assert.equal(tempCanvases[i].height, 0);
+    }
+  }
+});
+
 test('App.jsx exposes PDF export actions, preserves PNG/Print actions, and avoids object/embed tags', () => {
   const appSource = fs.readFileSync(path.join(repoRoot, 'src/App.jsx'), 'utf8');
 
@@ -362,7 +457,7 @@ test('App.jsx exposes PDF export actions, preserves PNG/Print actions, and avoid
   assert.match(appSource, /sortDetections\(allDetections,\s*'page'\)/);
   assert.match(
     appSource,
-    /create4x6PdfFromSources\(\s*sources,\s*\{\s*concurrency:\s*2,\s*yieldBetweenPages:\s*true\s*\}\s*\)/
+    /createPdfFromSources\(\s*sources,\s*\{\s*widthPt:\s*currentPreset\.widthPt,\s*heightPt:\s*currentPreset\.heightPt,\s*concurrency:\s*isSheet\s*\?\s*1\s*:\s*2,\s*yieldBetweenPages:\s*true\s*\}\s*\)/
   );
   assert.doesNotMatch(appSource, /<object\b|<embed\b/i);
 });

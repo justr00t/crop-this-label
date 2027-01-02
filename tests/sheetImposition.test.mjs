@@ -28,7 +28,11 @@ import {
   buildDynamicPrintCss,
   syncDynamicPrintStyle
 } from '../src/utils/printSheet.js';
-import { FIT_MODES } from '../src/utils/labelRenderer.js';
+import {
+  FIT_MODES,
+  THERMAL_PRESETS,
+  marginMmToPixels
+} from '../src/utils/labelRenderer.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -359,6 +363,122 @@ test('renderPresetToCanvas renders thermal presets and composed multi-up sheets 
   assert.equal(noGuideCanvas.height, 3508);
   assert.equal(noGuideCanvas.calls.filter((c) => c.op === 'drawImage').length, 1);
   assert.equal(noGuideCanvas.calls.filter((c) => c.op === 'stroke').length, 0);
+});
+
+test('renderPresetToCanvas forwards marginMm and thermalPreset to both thermal and sheet presets without touching cut guides', () => {
+  const fakeSource = { naturalWidth: 2000, naturalHeight: 3000 };
+  const cropSpec = { source: fakeSource, sx: 100, sy: 100, sw: 1000, sh: 1500 };
+
+  function createPixelTrackingMockCanvas(fillGray = 140) {
+    const base = createMockCanvas();
+    const imageDataOps = [];
+    const baseCtx = base.getContext('2d');
+    baseCtx.getImageData = (x, y, w, h) => {
+      // Populate with a mid-gray pixel so crisp/threshold visibly transform it
+      const data = new Uint8ClampedArray([fillGray, fillGray, fillGray, 255]);
+      imageDataOps.push({ op: 'getImageData', x, y, w, h, data });
+      return { width: w, height: h, data };
+    };
+    baseCtx.putImageData = (imageData, x, y) => {
+      base.calls.push({ op: 'putImageData', x, y, pixel: Array.from(imageData.data.slice(0, 4)) });
+      imageDataOps.push({ op: 'putImageData', x, y, pixel: Array.from(imageData.data.slice(0, 4)) });
+    };
+    return { ...base, imageDataOps };
+  }
+
+  // 1. Thermal preset (4x6.75) with 4mm margin + threshold
+  const thermalCanvas = createPixelTrackingMockCanvas(140);
+  const docTab = getPresetById('4x6.75');
+  const thermalLayout = renderPresetToCanvas(
+    thermalCanvas,
+    docTab,
+    [{ slotIndex: 0, cropSpec, rotationDeg: 0 }],
+    { fitMode: FIT_MODES.FIT, marginMm: 4, thermalPreset: THERMAL_PRESETS.THRESHOLD }
+  );
+  assert.equal(thermalLayout.marginPx, marginMmToPixels(4));
+  const thermalPut = thermalCanvas.imageDataOps.find((op) => op.op === 'putImageData');
+  assert.ok(thermalPut, 'Thermal preset must run thermal enhancement pass');
+  assert.deepEqual(thermalPut.pixel, [0, 0, 0, 255], 'Threshold should binarize lum=140 to pure black');
+
+  // 2. Sheet preset (letter-4up) with 0mm vs 4mm margin + crisp/threshold and cut guides ON
+  const sheetNoMarginCanvas = createPixelTrackingMockCanvas(140);
+  const letter4up = getPresetById('letter-4up');
+  const noMarginResult = renderPresetToCanvas(
+    sheetNoMarginCanvas,
+    letter4up,
+    [{ slotIndex: 0, cropSpec, rotationDeg: 0 }],
+    { marginMm: 0, thermalPreset: THERMAL_PRESETS.ORIGINAL, showCutGuides: true }
+  );
+
+  const sheetTunedCanvas = createPixelTrackingMockCanvas(140);
+  const tunedResult = renderPresetToCanvas(
+    sheetTunedCanvas,
+    letter4up,
+    [
+      { slotIndex: 0, cropSpec, rotationDeg: 0 },
+      { slotIndex: 3, cropSpec, rotationDeg: 0 }
+    ],
+    { marginMm: 4, thermalPreset: THERMAL_PRESETS.THRESHOLD, showCutGuides: true }
+  );
+
+  assert.equal(tunedResult.placements.length, 2);
+  assert.equal(tunedResult.placements[0].marginPx, marginMmToPixels(4));
+  assert.ok(
+    tunedResult.placements[0].drawW < noMarginResult.placements[0].drawW,
+    'Non-zero marginMm must visibly inset drawn label width inside sheet slot'
+  );
+  assert.ok(
+    tunedResult.placements[0].drawH < noMarginResult.placements[0].drawH,
+    'Non-zero marginMm must visibly inset drawn label height inside sheet slot'
+  );
+
+  const cutLines = computeCutLines(letter4up);
+  const getOps = sheetTunedCanvas.imageDataOps.filter((op) => op.op === 'getImageData');
+  const putOps = sheetTunedCanvas.imageDataOps.filter((op) => op.op === 'putImageData');
+  assert.equal(getOps.length, 2, 'Each drawn sheet slot must run thermal enhancement');
+  assert.equal(putOps.length, 2);
+  for (const put of putOps) {
+    assert.deepEqual(put.pixel, [0, 0, 0, 255], 'Threshold must binarize slot pixels');
+  }
+
+  // Every thermal getImageData rect must stay strictly away from cut lines
+  for (const rect of getOps) {
+    for (const line of cutLines) {
+      if (line.y1 === line.y2) {
+        assert.ok(
+          line.y1 < rect.y || line.y1 > rect.y + rect.h,
+          `Thermal pass y=[${rect.y}, ${rect.y + rect.h}] must not touch horizontal cut line y=${line.y1}`
+        );
+      } else {
+        assert.ok(
+          line.x1 < rect.x || line.x1 > rect.x + rect.w,
+          `Thermal pass x=[${rect.x}, ${rect.x + rect.w}] must not touch vertical cut line x=${line.x1}`
+        );
+      }
+    }
+  }
+
+  // Cut guides must be drawn AFTER all slot thermal passes and preserve gray stroke color
+  const lastPutIdx = sheetTunedCanvas.calls.map((c) => c.op).lastIndexOf('putImageData');
+  const firstStrokeIdx = sheetTunedCanvas.calls.findIndex((c) => c.op === 'stroke');
+  assert.ok(firstStrokeIdx > lastPutIdx, 'Cut guides must draw after slot thermal enhancement');
+  const strokeCalls = sheetTunedCanvas.calls.filter((c) => c.op === 'stroke');
+  assert.equal(strokeCalls.length, 2);
+  for (const stroke of strokeCalls) {
+    assert.equal(stroke.strokeStyle, '#9b958e', 'Cut guides must stay clean gray');
+  }
+
+  // 3. Crisp preset also transforms mid-gray pixels on sheet slots
+  const crispSheetCanvas = createPixelTrackingMockCanvas(120);
+  renderPresetToCanvas(
+    crispSheetCanvas,
+    getPresetById('letter-2up'),
+    [{ slotIndex: 0, cropSpec, rotationDeg: 0 }],
+    { marginMm: 2, thermalPreset: THERMAL_PRESETS.CRISP, showCutGuides: true }
+  );
+  const crispPut = crispSheetCanvas.imageDataOps.find((op) => op.op === 'putImageData');
+  assert.ok(crispPut, 'Crisp thermal preset must run on sheet slots');
+  assert.notEqual(crispPut.pixel[0], 120, 'Crisp curve must adjust mid-gray contrast');
 });
 
 test('buildDynamicPrintCss and syncDynamicPrintStyle generate exact @page rules with zero margin', () => {

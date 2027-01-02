@@ -114,6 +114,26 @@ test('buildSheetCompositionSignature hits cache for same-sheet Auto-pack navigat
       ]
     })
   );
+  assert.notEqual(
+    sigLabel1Selected,
+    buildSheetCompositionSignature({
+      presetId: 'letter-4up',
+      placement: 'auto',
+      showCutGuides: true,
+      marginMm: 4,
+      slots: baseSlots
+    })
+  );
+  assert.notEqual(
+    sigLabel1Selected,
+    buildSheetCompositionSignature({
+      presetId: 'letter-4up',
+      placement: 'auto',
+      showCutGuides: true,
+      thermalPreset: 'threshold',
+      slots: baseSlots
+    })
+  );
 });
 
 test('computePreviewCanvasSize scales by devicePixelRatio, preserves aspect ratio, and caps to source dimensions', () => {
@@ -292,7 +312,10 @@ test('App.jsx renders direct preview canvas with accessible role/aria-label and 
   assert.match(appSource, /aria-label=\{`Cropped \$\{activePreset\.printTitle\}`\}/);
   assert.doesNotMatch(appSource, /\bpublishCanvasBlob\b/);
   assert.match(appSource, /const ensureActivePngExport\s*=/);
-  assert.match(appSource, /create4x6PdfFromSources\(\[exported\.blob\]\)/);
+  assert.match(
+    appSource,
+    /createPdfFromSources\(\[exported\.blob\],\s*\{\s*widthPt:\s*currentPreset\.widthPt,\s*heightPt:\s*currentPreset\.heightPt\s*\}\)/
+  );
   assert.match(appSource, /const renderDetectionBlobUrl\s*=/);
   assert.match(appSource, /const renderSheetBlobUrl\s*=/);
 });
