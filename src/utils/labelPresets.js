@@ -24,6 +24,8 @@ export const LABEL_PRESETS = Object.freeze([
     fullName: '4×6" Thermal',
     widthPx: LABEL_TARGET_WIDTH, // 1200 (4.00 in @ 300 DPI)
     heightPx: LABEL_TARGET_HEIGHT, // 1800 (6.00 in @ 300 DPI)
+    widthPt: 288, // 4.00 in @ 72 pt/in
+    heightPt: 432, // 6.00 in @ 72 pt/in
     pageCssSize: '4in 6in',
     pageCssWidth: '4in',
     pageCssHeight: '6in',
@@ -45,6 +47,8 @@ export const LABEL_PRESETS = Object.freeze([
     fullName: '4×6.75" DocTab',
     widthPx: 1200, // 4.00 in @ 300 DPI
     heightPx: 2025, // 6.75 in @ 300 DPI
+    widthPt: 288, // 4.00 in @ 72 pt/in
+    heightPt: 486, // 6.75 in @ 72 pt/in
     pageCssSize: '4in 6.75in',
     pageCssWidth: '4in',
     pageCssHeight: '6.75in',
@@ -66,6 +70,8 @@ export const LABEL_PRESETS = Object.freeze([
     fullName: '4×4" Thermal',
     widthPx: 1200, // 4.00 in @ 300 DPI
     heightPx: 1200, // 4.00 in @ 300 DPI
+    widthPt: 288, // 4.00 in @ 72 pt/in
+    heightPt: 288, // 4.00 in @ 72 pt/in
     pageCssSize: '4in 4in',
     pageCssWidth: '4in',
     pageCssHeight: '4in',
@@ -87,6 +93,8 @@ export const LABEL_PRESETS = Object.freeze([
     fullName: 'A6 (100×150mm)',
     widthPx: 1181, // 100 mm @ 300 DPI
     heightPx: 1772, // 150 mm @ 300 DPI
+    widthPt: 283.46, // 100 mm @ 72/25.4 pt/mm
+    heightPt: 425.2, // 150 mm @ 72/25.4 pt/mm
     pageCssSize: '100mm 150mm',
     pageCssWidth: '100mm',
     pageCssHeight: '150mm',
@@ -108,6 +116,8 @@ export const LABEL_PRESETS = Object.freeze([
     fullName: 'Letter 2-up (8.5×11")',
     widthPx: 2550, // 8.50 in @ 300 DPI
     heightPx: 3300, // 11.00 in @ 300 DPI
+    widthPt: 612, // 8.50 in @ 72 pt/in
+    heightPt: 792, // 11.00 in @ 72 pt/in
     pageCssSize: 'letter',
     pageCssWidth: '8.5in',
     pageCssHeight: '11in',
@@ -133,6 +143,8 @@ export const LABEL_PRESETS = Object.freeze([
     fullName: 'Letter 4-up (8.5×11")',
     widthPx: 2550, // 8.50 in @ 300 DPI
     heightPx: 3300, // 11.00 in @ 300 DPI
+    widthPt: 612, // 8.50 in @ 72 pt/in
+    heightPt: 792, // 11.00 in @ 72 pt/in
     pageCssSize: 'letter',
     pageCssWidth: '8.5in',
     pageCssHeight: '11in',
@@ -163,6 +175,8 @@ export const LABEL_PRESETS = Object.freeze([
     fullName: 'A4 2-up (210×297mm)',
     widthPx: 2480, // 210 mm @ 300 DPI
     heightPx: 3508, // 297 mm @ 300 DPI
+    widthPt: 595.28, // 210 mm @ 72/25.4 pt/mm
+    heightPt: 841.89, // 297 mm @ 72/25.4 pt/mm
     pageCssSize: 'A4',
     pageCssWidth: '210mm',
     pageCssHeight: '297mm',
@@ -188,6 +202,8 @@ export const LABEL_PRESETS = Object.freeze([
     fullName: 'A4 4-up (210×297mm)',
     widthPx: 2480, // 210 mm @ 300 DPI
     heightPx: 3508, // 297 mm @ 300 DPI
+    widthPt: 595.28, // 210 mm @ 72/25.4 pt/mm
+    heightPt: 841.89, // 297 mm @ 72/25.4 pt/mm
     pageCssSize: 'A4',
     pageCssWidth: '210mm',
     pageCssHeight: '297mm',

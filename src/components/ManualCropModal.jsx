@@ -2,9 +2,13 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { ChevronLeft, ChevronRight, ArrowLeftRight, X } from 'lucide-react';
 import {
   MIN_CROP_SIZE,
+  getPresetBaseAspect,
+  getPresetCropLabels,
+  detectCropOrientation,
   getTargetAspect,
   createCenteredCropBox,
   clampCropBox,
+  roundAndClampCropBox,
   moveCropBox,
   resizeCropBox,
   snapBoxToAspect,
@@ -27,6 +31,7 @@ const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export function ManualCropModal({
+  activePreset = null,
   pageTotal,
   initialPageIndex = 0,
   initialDetection = null,
@@ -34,6 +39,9 @@ export function ManualCropModal({
   onCancel,
   onApply
 }) {
+  const baseAspect = getPresetBaseAspect(activePreset);
+  const cropLabels = getPresetCropLabels(activePreset);
+
   const [pageIndex, setPageIndex] = useState(initialPageIndex);
   const [loadedState, setLoadedState] = useState({
     pageIndex: -1,
@@ -42,13 +50,9 @@ export function ManualCropModal({
   });
   const [cropBox, setCropBox] = useState(null);
   const [lockAspect, setLockAspect] = useState(true);
-  const [orientation, setOrientation] = useState(() => {
-    if (initialDetection?.boundingBox) {
-      const [, , bw, bh] = initialDetection.boundingBox;
-      return bw > bh ? 'landscape' : 'portrait';
-    }
-    return 'portrait';
-  });
+  const [orientation, setOrientation] = useState(() =>
+    detectCropOrientation(initialDetection?.boundingBox, 'portrait')
+  );
 
   const isLoadingPage = loadedState.pageIndex !== pageIndex;
   const pageData = isLoadingPage ? null : loadedState.data;
@@ -112,13 +116,18 @@ export function ManualCropModal({
           );
           setCropBox(clampCropBox(mapped, data.width, data.height, MIN_CROP_SIZE));
         } else {
-          const defaultOrient =
-            initialDetection?.boundingBox &&
-            initialDetection.boundingBox[2] > initialDetection.boundingBox[3]
-              ? 'landscape'
-              : 'portrait';
+          const defaultOrient = detectCropOrientation(
+            initialDetection?.boundingBox,
+            'portrait'
+          );
           setCropBox(
-            createCenteredCropBox(data.width, data.height, defaultOrient)
+            createCenteredCropBox(
+              data.width,
+              data.height,
+              defaultOrient,
+              0.72,
+              baseAspect
+            )
           );
         }
       })
@@ -131,7 +140,7 @@ export function ManualCropModal({
         });
         setCropBox(null);
       });
-  }, [pageIndex, loadPage, initialDetection]);
+  }, [pageIndex, loadPage, initialDetection, baseAspect]);
 
   // Lock body scroll and focus dialog on mount
   useEffect(() => {
@@ -225,7 +234,7 @@ export function ManualCropModal({
           pageData.height,
           {
             lockAspect,
-            targetAspect: getTargetAspect(orientation),
+            targetAspect: getTargetAspect(orientation, baseAspect),
             minSize: MIN_CROP_SIZE
           }
         );
@@ -236,7 +245,7 @@ export function ManualCropModal({
         setCropBox(nextBox);
       }
     },
-    [pageData, lockAspect, orientation]
+    [pageData, lockAspect, orientation, baseAspect]
   );
 
   const handlePointerDown = useCallback(
@@ -415,25 +424,25 @@ export function ManualCropModal({
         pageData.height,
         {
           lockAspect,
-          targetAspect: getTargetAspect(orientation),
+          targetAspect: getTargetAspect(orientation, baseAspect),
           minSize: MIN_CROP_SIZE
         }
       );
       latestCropBoxRef.current = nextBox;
       setCropBox(nextBox);
     },
-    [pageData, lockAspect, orientation]
+    [pageData, lockAspect, orientation, baseAspect]
   );
 
   const handleSelectLocked = () => {
     setLockAspect(true);
     if (cropBox && pageData) {
-      const nextOrientation = cropBox[2] > cropBox[3] ? 'landscape' : 'portrait';
+      const nextOrientation = detectCropOrientation(cropBox, orientation);
       setOrientation(nextOrientation);
       setCropBox(
         snapBoxToAspect(
           cropBox,
-          getTargetAspect(nextOrientation),
+          getTargetAspect(nextOrientation, baseAspect),
           pageData.width,
           pageData.height,
           MIN_CROP_SIZE
@@ -454,7 +463,7 @@ export function ManualCropModal({
       setCropBox(
         snapBoxToAspect(
           cropBox,
-          getTargetAspect(nextOrientation),
+          getTargetAspect(nextOrientation, baseAspect),
           pageData.width,
           pageData.height,
           MIN_CROP_SIZE
@@ -465,14 +474,14 @@ export function ManualCropModal({
 
   const handleApplyClick = () => {
     if (!cropBox || !pageData) return;
-    const clamped = clampCropBox(
+    const finalBox = roundAndClampCropBox(
       cropBox,
       pageData.width,
       pageData.height,
       MIN_CROP_SIZE
     );
     onApply({
-      boundingBox: clamped.map((v) => Math.round(v)),
+      boundingBox: finalBox,
       pageSrc: pageData.src,
       pageIndex,
       pageNum: pageIndex + 1,
@@ -513,7 +522,7 @@ export function ManualCropModal({
         {/* Header Strip */}
         <div className="crop-modal-header">
           <h2 id="modal-crop-title" className="crop-modal-title">
-            ADJUST 4×6 CROP
+            {cropLabels.title}
           </h2>
           <div className="crop-modal-header-right">
             {pageTotal > 1 && (
@@ -652,7 +661,7 @@ export function ManualCropModal({
                 aria-pressed={lockAspect}
                 onClick={handleSelectLocked}
               >
-                Lock 4×6 Ratio
+                {cropLabels.lockButton}
               </button>
               <button
                 type="button"
@@ -663,18 +672,24 @@ export function ManualCropModal({
                 Freeform
               </button>
             </div>
-            {lockAspect && (
+            {lockAspect && !cropLabels.isSquare && (
               <button
                 type="button"
                 className="kraft-btn crop-orient-btn"
                 onClick={handleToggleOrientation}
                 aria-label={`Switch locked aspect ratio orientation. Currently ${
-                  orientation === 'portrait' ? '4 by 6 portrait' : '6 by 4 landscape'
+                  orientation === 'portrait'
+                    ? cropLabels.portraitAria
+                    : cropLabels.landscapeAria
                 }`}
-                title="Swap 4:6 portrait / 6:4 landscape"
+                title={cropLabels.swapTitle}
               >
                 <ArrowLeftRight size={13} aria-hidden="true" />
-                <span>{orientation === 'portrait' ? '4:6' : '6:4'}</span>
+                <span>
+                  {orientation === 'portrait'
+                    ? cropLabels.portraitChip
+                    : cropLabels.landscapeChip}
+                </span>
               </button>
             )}
           </div>
