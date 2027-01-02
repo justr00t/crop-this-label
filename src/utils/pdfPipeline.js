@@ -1,4 +1,8 @@
 export const DETECTION_SIZE = 640;
+export const MODAL_STAGE_MAX_HEIGHT = 520;
+export const MODAL_PREVIEW_MIN_SCALE = 1.5;
+export const MODAL_PREVIEW_MAX_SCALE = 2.0;
+export const MODAL_PAGE_CACHE_LIMIT = 3;
 
 /**
  * Computes a PDF render scale whose resulting viewport fits within
@@ -11,6 +15,97 @@ export function computeDetectionScale(
 ) {
   if (!baseWidth || !baseHeight || !targetSize) return 1.0;
   return Math.max(0.05, Math.min(targetSize / baseWidth, targetSize / baseHeight));
+}
+
+/**
+ * Computes a display-sized PDF render scale for the Manual Crop Modal,
+ * capped to modal stage height * devicePixelRatio and clamped to [1.5, 2.0].
+ */
+export function computeModalPreviewScale(
+  baseWidth,
+  baseHeight,
+  {
+    stageMaxHeight = MODAL_STAGE_MAX_HEIGHT,
+    devicePixelRatio = typeof window !== 'undefined' &&
+    Number.isFinite(window.devicePixelRatio)
+      ? window.devicePixelRatio
+      : 1,
+    minScale = MODAL_PREVIEW_MIN_SCALE,
+    maxScale = MODAL_PREVIEW_MAX_SCALE
+  } = {}
+) {
+  if (!baseWidth || !baseHeight || baseWidth <= 0 || baseHeight <= 0) {
+    return minScale;
+  }
+  const dpr = Math.max(1, Number.isFinite(devicePixelRatio) ? devicePixelRatio : 1);
+  const effectiveHeight = Math.max(1, stageMaxHeight) * dpr;
+  const targetScale = effectiveHeight / baseHeight;
+  return Math.min(maxScale, Math.max(minScale, targetScale));
+}
+
+/**
+ * Retrieves an entry from a modal page LRU cache and refreshes its recency.
+ */
+export function getModalPageCacheEntry(cache, pageIndex) {
+  if (!cache || !cache.has(pageIndex)) return null;
+  const entry = cache.get(pageIndex);
+  cache.delete(pageIndex);
+  cache.set(pageIndex, entry);
+  return entry;
+}
+
+/**
+ * Stores an entry in a bounded modal page LRU cache and revokes any evicted
+ * or replaced blob URLs.
+ */
+export function setModalPageCacheEntry(
+  cache,
+  pageIndex,
+  entry,
+  {
+    maxEntries = MODAL_PAGE_CACHE_LIMIT,
+    revokeUrl = (url) => URL.revokeObjectURL(url)
+  } = {}
+) {
+  if (!cache) return;
+  if (cache.has(pageIndex)) {
+    const prev = cache.get(pageIndex);
+    const prevUrl = typeof prev === 'string' ? prev : prev?.src;
+    const nextUrl = typeof entry === 'string' ? entry : entry?.src;
+    if (prevUrl && prevUrl !== nextUrl && prevUrl.startsWith('blob:')) {
+      revokeUrl(prevUrl);
+    }
+    cache.delete(pageIndex);
+  }
+  cache.set(pageIndex, entry);
+
+  const limit = Math.max(1, maxEntries);
+  while (cache.size > limit) {
+    const oldestKey = cache.keys().next().value;
+    const oldest = cache.get(oldestKey);
+    cache.delete(oldestKey);
+    const oldestUrl = typeof oldest === 'string' ? oldest : oldest?.src;
+    if (oldestUrl && oldestUrl.startsWith('blob:')) {
+      revokeUrl(oldestUrl);
+    }
+  }
+}
+
+/**
+ * Revokes all blob URLs in a modal page cache and clears it.
+ */
+export function clearModalPageCache(
+  cache,
+  { revokeUrl = (url) => URL.revokeObjectURL(url) } = {}
+) {
+  if (!cache) return;
+  for (const entry of cache.values()) {
+    const url = typeof entry === 'string' ? entry : entry?.src;
+    if (url && url.startsWith('blob:')) {
+      revokeUrl(url);
+    }
+  }
+  cache.clear();
 }
 
 /**

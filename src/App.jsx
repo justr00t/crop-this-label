@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, lazy, Suspense } from 'react';
 import {
   Upload,
   Crop,
@@ -18,13 +18,9 @@ import {
   SlidersHorizontal,
   FileText
 } from 'lucide-react';
-import * as pdfjsLib from 'pdfjs-dist/build/pdf.mjs';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import modelUrl from './assets/label-model.onnx';
 import { BrandLogo } from './components/BrandLogo';
 import { FileDropzone } from './components/FileDropzone';
-import { ManualCropModal } from './components/ManualCropModal';
-import { PrinterGuideDrawer } from './components/PrinterGuideDrawer';
 import { GlobalDropOverlay } from './components/GlobalDropOverlay';
 import { IntakeNotice } from './components/IntakeNotice';
 import { IntakeQueueStrip } from './components/IntakeQueueStrip';
@@ -54,7 +50,12 @@ import {
 } from './utils/intakeQueue';
 import {
   DETECTION_SIZE,
+  MODAL_STAGE_MAX_HEIGHT,
   computeDetectionScale,
+  computeModalPreviewScale,
+  getModalPageCacheEntry,
+  setModalPageCacheEntry,
+  clearModalPageCache,
   mapBoundingBoxToFullRes,
   extractDetectionImageData,
   canvasToBlob,
@@ -125,10 +126,39 @@ import {
   detectBrowserFamily,
   buildGitHubIssueUrl
 } from './utils/errorRecovery';
-import { generateSampleCarrierSheetFile } from './utils/sampleCarrierSheet';
 import './App.css';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+let pdfjsPromise = null;
+
+function loadPdfJs() {
+  if (!pdfjsPromise) {
+    pdfjsPromise = Promise.all([
+      import('pdfjs-dist/build/pdf.mjs'),
+      import('pdfjs-dist/build/pdf.worker.min.mjs?url')
+    ])
+      .then(([pdfjsLib, workerModule]) => {
+        pdfjsLib.GlobalWorkerOptions.workerSrc = workerModule.default;
+        return pdfjsLib;
+      })
+      .catch((err) => {
+        pdfjsPromise = null;
+        throw err;
+      });
+  }
+  return pdfjsPromise;
+}
+
+const ManualCropModal = lazy(() =>
+  import('./components/ManualCropModal').then((module) => ({
+    default: module.ManualCropModal
+  }))
+);
+
+const PrinterGuideDrawer = lazy(() =>
+  import('./components/PrinterGuideDrawer').then((module) => ({
+    default: module.PrinterGuideDrawer
+  }))
+);
 
 const DEFAULT_DOCUMENT_TITLE = 'Crop This Label — 4×6 Thermal & Sheet Label Cropper';
 
@@ -262,7 +292,6 @@ function App() {
   const modelInitRunIdRef = useRef(0);
   const modelInitInFlightRef = useRef(false);
   const disableSimdRef = useRef(false);
-  const modelAbortControllerRef = useRef(null);
   const rejectWorkerInitRef = useRef(null);
   const pendingWorkerRequestsRef = useRef(new Map());
   const requestIdCounterRef = useRef(0);
@@ -281,6 +310,8 @@ function App() {
   const isMountedRef = useRef(true);
   const lastFileTypeRef = useRef('unknown');
   const cropModalTriggerRef = useRef(null);
+  const cropModalOpenRef = useRef(false);
+  const modalSessionIdRef = useRef(0);
   const printerGuideTriggerRef = useRef(null);
   const activeCropRef = useRef(null);
   const defaultRotationDegRef = useRef(defaultRotationDeg);
@@ -406,6 +437,13 @@ function App() {
     return bucket;
   }, []);
 
+  const revokeModalPageUrls = useCallback((queueItemId = activeQueueIdRef.current) => {
+    if (!queueItemId) return;
+    const bucket = queueResourcesRef.current.get(queueItemId);
+    if (!bucket) return;
+    clearModalPageCache(bucket.modalPageUrls);
+  }, []);
+
   const releaseResourceBucket = useCallback(
     (bucket) => {
       if (!bucket) return;
@@ -428,10 +466,7 @@ function App() {
       }
       bucket.fullPageCanvasCache.clear();
 
-      for (const url of bucket.modalPageUrls.values()) {
-        URL.revokeObjectURL(url);
-      }
-      bucket.modalPageUrls.clear();
+      clearModalPageCache(bucket.modalPageUrls);
 
       for (const url of bucket.objectUrls) {
         URL.revokeObjectURL(url);
@@ -486,6 +521,12 @@ function App() {
   }, [releaseResourceBucket]);
 
   const rejectPendingWorkerRequests = useCallback(() => {
+    if (workerRef.current && !workerInitFailedRef.current) {
+      workerRef.current.postMessage({
+        type: 'cancel',
+        minValidRunId: activeRunIdRef.current
+      });
+    }
     for (const pending of pendingWorkerRequestsRef.current.values()) {
       pending.reject(createAbortError());
     }
@@ -493,10 +534,6 @@ function App() {
   }, []);
 
   const spawnWorker = useCallback(function spawn() {
-    if (modelAbortControllerRef.current) {
-      modelAbortControllerRef.current.abort();
-      modelAbortControllerRef.current = null;
-    }
     if (rejectWorkerInitRef.current) {
       rejectWorkerInitRef.current(createAbortError());
       rejectWorkerInitRef.current = null;
@@ -506,9 +543,6 @@ function App() {
       workerRef.current = null;
     }
     workerInitFailedRef.current = false;
-
-    const controller = new AbortController();
-    modelAbortControllerRef.current = controller;
 
     const worker = new Worker(
       new URL('./workers/labelWorker.js', import.meta.url),
@@ -561,7 +595,6 @@ function App() {
 
     initTimeoutId = setTimeout(() => {
       if (initSettled) return;
-      controller.abort();
       if (workerRef.current === worker) {
         worker.terminate();
         workerRef.current = null;
@@ -684,6 +717,9 @@ function App() {
     };
 
     worker.onerror = () => {
+      if (workerRef.current === worker) {
+        workerInitFailedRef.current = true;
+      }
       const crashError = new Error(
         'Label detection worker encountered an error.'
       );
@@ -700,40 +736,11 @@ function App() {
 
     workerRef.current = worker;
 
-    fetch(modelUrl, { signal: controller.signal })
-      .then((response) => {
-        if (!response.ok) {
-          throw new Error(
-            `Failed to load label detection model (HTTP ${response.status}).`
-          );
-        }
-        return response.arrayBuffer();
-      })
-      .then((buffer) => {
-        if (controller.signal.aborted || workerRef.current !== worker) {
-          return;
-        }
-        worker.postMessage(
-          {
-            type: 'init',
-            modelBuffer: buffer,
-            disableSimd: disableSimdRef.current
-          },
-          [buffer]
-        );
-      })
-      .catch((err) => {
-        if (err?.name === 'AbortError' || controller.signal.aborted) {
-          settleReject(createAbortError());
-          return;
-        }
-        console.warn('AI Model fetch failed:', err);
-        settleReject(
-          createInitError(
-            'Unable to load the label detection model. Please check your connection and try again.'
-          )
-        );
-      });
+    worker.postMessage({
+      type: 'init',
+      modelUrl,
+      disableSimd: disableSimdRef.current
+    });
 
     return worker;
   }, [announce]);
@@ -1788,10 +1795,6 @@ function App() {
     return () => {
       modelInitRunIdRef.current += 1;
       modelInitInFlightRef.current = false;
-      if (modelAbortControllerRef.current) {
-        modelAbortControllerRef.current.abort();
-        modelAbortControllerRef.current = null;
-      }
       if (rejectWorkerInitRef.current) {
         rejectWorkerInitRef.current(createAbortError());
         rejectWorkerInitRef.current = null;
@@ -1893,11 +1896,18 @@ function App() {
     rejectPendingWorkerRequests();
     clearWorkingState();
     setSourceFileName('Waiting for file');
+    if (workerRef.current && !workerInitFailedRef.current) {
+      markUserReset();
+      setStatus('ready');
+      announce('Scanning cancelled. Ready for a new shipping label file.');
+      return;
+    }
     announce('Scanning cancelled. Reloading label detector.');
     startModelInitialization({ force: true, focusOnReady: true });
   }, [
     rejectPendingWorkerRequests,
     clearWorkingState,
+    markUserReset,
     announce,
     startModelInitialization
   ]);
@@ -1952,6 +1962,7 @@ function App() {
           {
             type: 'infer',
             requestId,
+            runId,
             imageData: imageData.data,
             width: imageData.width,
             height: imageData.height,
@@ -2141,6 +2152,9 @@ function App() {
   const processPdf = useCallback(
     async (item, bucket, runId) => {
       const arrayBuffer = await item.file.arrayBuffer();
+      if (activeRunIdRef.current !== runId) throw createAbortError();
+
+      const pdfjsLib = await loadPdfJs();
       if (activeRunIdRef.current !== runId) throw createAbortError();
 
       const pdf = await pdfjsLib.getDocument({
@@ -2590,6 +2604,9 @@ function App() {
     setIsGeneratingSample(true);
     setIntakeNotice(null);
     try {
+      const { generateSampleCarrierSheetFile } = await import(
+        './utils/sampleCarrierSheet'
+      );
       const sampleFile = await generateSampleCarrierSheetFile();
       if (!isMountedRef.current || statusRef.current !== 'ready') {
         return;
@@ -2610,6 +2627,41 @@ function App() {
       }
     }
   }, [isGeneratingSample, processFile, announce]);
+
+  useEffect(() => {
+    if (status !== 'ready') return undefined;
+
+    let idleId = null;
+    let timeoutId = null;
+
+    const prefetchPdfJs = () => {
+      loadPdfJs().catch(() => {
+        // Swallow idle prefetch errors; processPdf will retry on demand.
+      });
+    };
+
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.requestIdleCallback === 'function'
+    ) {
+      idleId = window.requestIdleCallback(prefetchPdfJs, { timeout: 2500 });
+    } else if (typeof window !== 'undefined') {
+      timeoutId = window.setTimeout(prefetchPdfJs, 1200);
+    }
+
+    return () => {
+      if (
+        idleId !== null &&
+        typeof window !== 'undefined' &&
+        typeof window.cancelIdleCallback === 'function'
+      ) {
+        window.cancelIdleCallback(idleId);
+      }
+      if (timeoutId !== null && typeof window !== 'undefined') {
+        window.clearTimeout(timeoutId);
+      }
+    };
+  }, [status]);
 
   useEffect(() => {
     if (
@@ -3779,30 +3831,86 @@ function App() {
       const bucket = queueResourcesRef.current.get(queueItemId);
       if (!queueItemId || !bucket) return null;
 
-      const isStale = () => activeQueueIdRef.current !== queueItemId;
+      const sessionId = modalSessionIdRef.current;
+      const isStale = () =>
+        activeQueueIdRef.current !== queueItemId ||
+        !cropModalOpenRef.current ||
+        modalSessionIdRef.current !== sessionId ||
+        !isMountedRef.current;
 
       if (bucket.sourceType === 'pdf' && bucket.pdfDoc) {
-        const fullCanvas = await renderFullResPdfPage(
-          pageIndex,
-          isStale,
-          queueItemId
-        );
-        if (!fullCanvas || isStale()) return null;
+        const cached = getModalPageCacheEntry(bucket.modalPageUrls, pageIndex);
+        if (cached) {
+          return cached;
+        }
 
-        let src = bucket.modalPageUrls.get(pageIndex);
-        if (!src) {
-          src = await canvasToObjectUrl(fullCanvas, 'image/jpeg', 0.92);
+        const pdf = bucket.pdfDoc;
+        const page = await pdf.getPage(pageIndex + 1);
+        const previewCanvas = document.createElement('canvas');
+        try {
+          if (isStale()) return null;
+
+          const baseViewport = page.getViewport({ scale: 1.0 });
+          const stageMaxHeight =
+            typeof window !== 'undefined' && Number.isFinite(window.innerHeight)
+              ? Math.min(window.innerHeight * 0.62, MODAL_STAGE_MAX_HEIGHT)
+              : MODAL_STAGE_MAX_HEIGHT;
+          const desiredScale = computeModalPreviewScale(
+            baseViewport.width,
+            baseViewport.height,
+            {
+              stageMaxHeight,
+              devicePixelRatio:
+                typeof window !== 'undefined' ? window.devicePixelRatio : 1
+            }
+          );
+          const renderScale = computeBoundedPdfScale(
+            baseViewport.width,
+            baseViewport.height,
+            desiredScale
+          );
+          const viewport = page.getViewport({ scale: renderScale });
+          const previewWidth = Math.max(
+            1,
+            Math.min(MAX_CANVAS_EDGE, Math.floor(viewport.width))
+          );
+          const previewHeight = Math.max(
+            1,
+            Math.min(MAX_CANVAS_EDGE, Math.floor(viewport.height))
+          );
+
+          previewCanvas.width = previewWidth;
+          previewCanvas.height = previewHeight;
+          const context = previewCanvas.getContext('2d');
+          if (!context) {
+            throw new Error('Could not acquire 2D canvas context.');
+          }
+          context.fillStyle = 'white';
+          context.fillRect(0, 0, previewWidth, previewHeight);
+          await page.render({ canvasContext: context, viewport }).promise;
+
+          if (isStale()) return null;
+
+          const src = await canvasToObjectUrl(previewCanvas, 'image/jpeg', 0.92);
           if (isStale()) {
             URL.revokeObjectURL(src);
             return null;
           }
-          bucket.modalPageUrls.set(pageIndex, src);
+
+          const entry = {
+            src,
+            width: previewWidth,
+            height: previewHeight
+          };
+          setModalPageCacheEntry(bucket.modalPageUrls, pageIndex, entry);
+          return entry;
+        } finally {
+          previewCanvas.width = 0;
+          previewCanvas.height = 0;
+          if (typeof page.cleanup === 'function') {
+            page.cleanup();
+          }
         }
-        return {
-          src,
-          width: fullCanvas.width,
-          height: fullCanvas.height
-        };
       }
 
       if (bucket.sourceImage) {
@@ -3817,16 +3925,21 @@ function App() {
 
       return null;
     },
-    [renderFullResPdfPage]
+    []
   );
 
   const openManualCropModal = useCallback((triggerEl = null) => {
     cropModalTriggerRef.current = triggerEl || document.activeElement;
+    modalSessionIdRef.current += 1;
+    cropModalOpenRef.current = true;
     setCropModalOpen(true);
   }, []);
 
   const closeManualCropModal = useCallback(() => {
+    cropModalOpenRef.current = false;
+    modalSessionIdRef.current += 1;
     setCropModalOpen(false);
+    revokeModalPageUrls(activeQueueIdRef.current);
     const trigger = cropModalTriggerRef.current;
     cropModalTriggerRef.current = null;
     requestAnimationFrame(() => {
@@ -3834,7 +3947,7 @@ function App() {
         trigger.focus();
       }
     });
-  }, []);
+  }, [revokeModalPageUrls]);
 
   const openPrinterGuide = useCallback((triggerEl = null) => {
     printerGuideTriggerRef.current = triggerEl || document.activeElement;
@@ -3869,7 +3982,12 @@ function App() {
       const currentSourceType =
         bucket?.sourceType || (bucket?.pdfDoc ? 'pdf' : 'image');
 
+      cropModalOpenRef.current = false;
+      modalSessionIdRef.current += 1;
       setCropModalOpen(false);
+      revokeModalPageUrls(queueItemId);
+
+      const safePdfPageSrc = bucket?.pageThumbnails?.[pageIndex] || null;
 
       if (wasError || allDetections.length === 0) {
         const manualDetection = {
@@ -3878,7 +3996,7 @@ function App() {
           sourceFileName: activeItem?.name || sourceFileName,
           boundingBox,
           confidence: 1,
-          pageSrc,
+          pageSrc: currentSourceType === 'pdf' ? safePdfPageSrc : pageSrc,
           pageIndex,
           pageNum,
           pageTotal: pageTotal || activeItem?.sourcePageCount || 1,
@@ -3911,17 +4029,18 @@ function App() {
             ? detectionIndex
             : 0;
         const existing = allDetections[idx];
+        const resolvedSourceType = existing.sourceType || currentSourceType;
         const updated = {
           ...existing,
           boundingBox,
-          pageSrc,
+          pageSrc: resolvedSourceType === 'pdf' ? safePdfPageSrc : pageSrc,
           pageIndex,
           pageNum,
           pageTotal:
             pageTotal || existing.pageTotal || activeItem?.sourcePageCount || 1,
           pageWidth,
           pageHeight,
-          sourceType: existing.sourceType || currentSourceType,
+          sourceType: resolvedSourceType,
           isManual: true
         };
         const nextDetections = allDetections.map((item, i) =>
@@ -3960,7 +4079,8 @@ function App() {
       invalidateCachedCrop,
       applyCrop,
       announce,
-      successHeadingRef
+      successHeadingRef,
+      revokeModalPageUrls
     ]
   );
 
@@ -5052,20 +5172,24 @@ function App() {
         />
 
         {cropModalOpen && (
-          <ManualCropModal
-            pageTotal={Math.max(1, sourcePageCount)}
-            initialPageIndex={
-              status === 'success' && activeCand ? activeCand.pageIndex ?? 0 : 0
-            }
-            initialDetection={status === 'success' ? activeCand : null}
-            loadPage={loadModalPage}
-            onCancel={closeManualCropModal}
-            onApply={handleApplyManualCrop}
-          />
+          <Suspense fallback={null}>
+            <ManualCropModal
+              pageTotal={Math.max(1, sourcePageCount)}
+              initialPageIndex={
+                status === 'success' && activeCand ? activeCand.pageIndex ?? 0 : 0
+              }
+              initialDetection={status === 'success' ? activeCand : null}
+              loadPage={loadModalPage}
+              onCancel={closeManualCropModal}
+              onApply={handleApplyManualCrop}
+            />
+          </Suspense>
         )}
 
         {printerGuideOpen && (
-          <PrinterGuideDrawer onClose={closePrinterGuide} />
+          <Suspense fallback={null}>
+            <PrinterGuideDrawer onClose={closePrinterGuide} />
+          </Suspense>
         )}
       </div>
 
