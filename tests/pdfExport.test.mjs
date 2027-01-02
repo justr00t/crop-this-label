@@ -18,7 +18,12 @@ import { LABEL_PRESETS, getPresetById } from '../src/utils/labelPresets.js';
 import { packDetectionsIntoSheets } from '../src/utils/sheetImposition.js';
 import {
   buildLabelPdfFilename,
-  buildBatchPdfFilename
+  buildBatchPdfFilename,
+  planBatchExport,
+  formatExportButtonLabels,
+  formatSinglePdfExportAnnouncement,
+  formatBatchPdfExportAnnouncement,
+  formatExportToastMessage
 } from '../src/utils/batchWorkflow.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -184,18 +189,143 @@ test('triggerPdfDownload downloads via temporary blob URL and revokes it', () =>
   assert.deepEqual(revokedUrls, ['blob:https://cropthislabel.com/test-pdf-url']);
 });
 
-test('PDF filename builders sanitize names for single and multi-label exports', () => {
+test('PDF filename builders sanitize names and include active preset slug and sheet counts', () => {
   assert.equal(
     buildLabelPdfFilename('orders-batch.pdf', 3, 2),
-    'orders-batch_p3_label2.pdf'
+    'orders-batch_p3_label2_4x6.pdf'
   );
   assert.equal(
-    buildLabelPdfFilename('Waiting for file', 1, 1),
-    'label_p1_label1.pdf'
+    buildLabelPdfFilename('orders-batch.pdf', 3, 2, '4x6.75'),
+    'orders-batch_p3_label2_4x6-75-doctab.pdf'
   );
+  assert.equal(
+    buildLabelPdfFilename('orders-batch.pdf', 1, 1, getPresetById('a6')),
+    'orders-batch_p1_label1_a6.pdf'
+  );
+  assert.equal(
+    buildLabelPdfFilename('Waiting for file', 1, 1, 'letter-4up'),
+    'label_p1_label1_letter-4up.pdf'
+  );
+
+  // Thermal batch PDF filenames include label count and preset slug
   assert.equal(
     buildBatchPdfFilename('USPS Batch (Oct 2026) #4!.PDF', 5),
     'USPS-Batch-Oct-2026-4_5_labels_4x6.pdf'
+  );
+  assert.equal(
+    buildBatchPdfFilename('USPS Batch (Oct 2026) #4!.PDF', 5, '4x4'),
+    'USPS-Batch-Oct-2026-4_5_labels_4x4.pdf'
+  );
+  assert.equal(
+    buildBatchPdfFilename('USPS Batch (Oct 2026) #4!.PDF', 3, 'a6'),
+    'USPS-Batch-Oct-2026-4_3_labels_a6.pdf'
+  );
+
+  // Desktop sheet batch PDF filenames include packed sheet count and preset slug
+  assert.equal(
+    buildBatchPdfFilename('USPS Batch (Oct 2026) #4!.PDF', 5, 'letter-4up'),
+    'USPS-Batch-Oct-2026-4_2_sheets_letter-4up.pdf'
+  );
+  assert.equal(
+    buildBatchPdfFilename('orders.pdf', 2, getPresetById('a4-2up'), 1),
+    'orders_1_sheet_a4-2up.pdf'
+  );
+  assert.equal(
+    buildBatchPdfFilename('orders.pdf', 5, 'letter-2up'),
+    'orders_3_sheets_letter-2up.pdf'
+  );
+  assert.equal(
+    buildBatchPdfFilename('orders.pdf', 9, 'a4-4up'),
+    'orders_3_sheets_a4-4up.pdf'
+  );
+});
+
+test('planBatchExport, formatExportButtonLabels, and announcement helpers adapt to thermal and sheet presets', () => {
+  const detections = [{ id: 'd1' }, { id: 'd2' }, { id: 'd3' }, { id: 'd4' }, { id: 'd5' }];
+
+  const thermalPlan = planBatchExport(detections, 'a6');
+  assert.equal(thermalPlan.isSheet, false);
+  assert.equal(thermalPlan.labelCount, 5);
+  assert.equal(thermalPlan.pageCount, 5);
+  assert.equal(thermalPlan.sheetCount, 0);
+  assert.equal(thermalPlan.sheets.length, 5);
+
+  const sheetPlan = planBatchExport(detections, 'letter-4up');
+  assert.equal(sheetPlan.isSheet, true);
+  assert.equal(sheetPlan.labelCount, 5);
+  assert.equal(sheetPlan.pageCount, 2);
+  assert.equal(sheetPlan.sheetCount, 2);
+  assert.equal(sheetPlan.slotsPerSheet, 4);
+  assert.deepEqual(
+    sheetPlan.sheets.map((chunk) => chunk.length),
+    [4, 1]
+  );
+
+  assert.deepEqual(
+    formatExportButtonLabels('a6', { totalReadyLabels: 5, totalPackedSheets: 1 }),
+    {
+      singlePdf: 'Download A6 PDF',
+      singlePng: 'Download A6 PNG',
+      singlePrint: 'Print A6 Label',
+      batchPdf: 'Download All (PDF)',
+      batchPng: 'Download All PNGs',
+      batchPrint: 'Print All (5)'
+    }
+  );
+
+  assert.deepEqual(
+    formatExportButtonLabels('letter-4up', { totalReadyLabels: 5, totalPackedSheets: 2 }),
+    {
+      singlePdf: 'Download Letter 4-up PDF',
+      singlePng: 'Download Letter 4-up PNG',
+      singlePrint: 'Print Letter 4-up',
+      batchPdf: 'Download All (PDF · 2 Sheets)',
+      batchPng: 'Download All PNGs (2 Sheets)',
+      batchPrint: 'Print All (2 Sheets)'
+    }
+  );
+
+  assert.equal(
+    formatSinglePdfExportAnnouncement('a6'),
+    'Downloaded A6 PDF label.'
+  );
+  assert.equal(
+    formatSinglePdfExportAnnouncement('letter-4up'),
+    'Downloaded Letter 4-up PDF sheet.'
+  );
+  assert.equal(
+    formatSinglePdfExportAnnouncement('4x4', { isError: true }),
+    'Could not generate 4×4 PDF label.'
+  );
+
+  assert.equal(
+    formatBatchPdfExportAnnouncement('4x6.75', { labelCount: 3 }),
+    'Downloaded 3 labels in one 4×6.75 PDF file.'
+  );
+  assert.equal(
+    formatBatchPdfExportAnnouncement('letter-4up', { labelCount: 5, sheetCount: 2 }),
+    'Downloaded 5 labels across 2 Letter 4-up sheets in one PDF file.'
+  );
+  assert.equal(
+    formatBatchPdfExportAnnouncement('a4-2up', { labelCount: 2, sheetCount: 1 }),
+    'Downloaded 2 labels across 1 A4 2-up sheet in one PDF file.'
+  );
+  assert.equal(
+    formatBatchPdfExportAnnouncement('a4-4up', { isError: true }),
+    'Could not generate multi-page A4 4-up PDF.'
+  );
+
+  assert.equal(
+    formatExportToastMessage('download', 'a6', 1),
+    'A6 label downloaded.'
+  );
+  assert.equal(
+    formatExportToastMessage('download', 'letter-4up', 2),
+    '2 Letter 4-up sheets downloaded.'
+  );
+  assert.equal(
+    formatExportToastMessage('print', '4x4', 1),
+    '4×4 label sent to printer.'
   );
 });
 
@@ -446,18 +576,27 @@ test('batch PDF export on 2-up and 4-up sheet presets packs labels per page at L
   }
 });
 
-test('App.jsx exposes PDF export actions, preserves PNG/Print actions, and avoids object/embed tags', () => {
+test('App.jsx exposes preset-aware PDF/PNG/Print export actions and avoids object/embed tags', () => {
   const appSource = fs.readFileSync(path.join(repoRoot, 'src/App.jsx'), 'utf8');
 
-  assert.match(appSource, /Download 4×6 PDF/);
-  assert.match(appSource, /Download All \(PDF\)/);
-  assert.match(appSource, /Download 4×6 PNG/);
-  assert.match(appSource, /Print 4×6 Label/);
+  assert.match(appSource, /formatExportButtonLabels\(activePreset,/);
+  assert.match(appSource, /exportLabels\.batchPdf/);
+  assert.match(appSource, /exportLabels\.singlePdf/);
+  assert.match(appSource, /exportLabels\.singlePng/);
+  assert.match(appSource, /exportLabels\.batchPng/);
+  assert.match(appSource, /exportLabels\.batchPrint/);
+  assert.match(appSource, /exportLabels\.singlePrint/);
   assert.match(appSource, /Generating PDF…/);
+  assert.match(appSource, /planBatchExport\(sheetSourceDetections,\s*currentPreset\)/);
+  assert.match(appSource, /formatSinglePdfExportAnnouncement\(currentPreset\)/);
+  assert.match(appSource, /formatBatchPdfExportAnnouncement\(currentPreset,/);
   assert.match(appSource, /sortDetections\(allDetections,\s*'page'\)/);
   assert.match(
     appSource,
     /createPdfFromSources\(\s*sources,\s*\{\s*widthPt:\s*currentPreset\.widthPt,\s*heightPt:\s*currentPreset\.heightPt,\s*concurrency:\s*isSheet\s*\?\s*1\s*:\s*2,\s*yieldBetweenPages:\s*true\s*\}\s*\)/
   );
+  assert.doesNotMatch(appSource, /Download 4×6 PDF/);
+  assert.doesNotMatch(appSource, /Download 4×6 PNG/);
+  assert.doesNotMatch(appSource, /Print 4×6 Label/);
   assert.doesNotMatch(appSource, /<object\b|<embed\b/i);
 });

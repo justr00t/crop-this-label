@@ -80,6 +80,14 @@ test('sanitizeBaseFilename and buildLabelFilename produce sanitized descriptive 
     buildLabelFilename('Waiting for file', 1, 1),
     'label_p1_label1.png'
   );
+  assert.equal(
+    buildLabelFilename('orders-batch.pdf', 3, 1, 'a6'),
+    'orders-batch_p3_label1_a6.png'
+  );
+  assert.equal(
+    buildLabelFilename('orders-batch.pdf', 1, 2, '4x6.75'),
+    'orders-batch_p1_label2_4x6-75-doctab.png'
+  );
   assert.equal(sanitizeBaseFilename('   '), 'label');
   assert.equal(sanitizeBaseFilename('path/to/my_label.png'), 'my_label');
 });

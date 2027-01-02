@@ -174,9 +174,14 @@ test('getQueueSummary and collectReadyLabels aggregate labels across multiple re
 
 test('App.jsx enables multi-file input, mounts IntakeQueueStrip, and exposes thermal tuning and batch PNG export', () => {
   const appSource = fs.readFileSync(path.join(repoRoot, 'src/App.jsx'), 'utf8');
+  const batchWorkflowSource = fs.readFileSync(
+    path.join(repoRoot, 'src/utils/batchWorkflow.js'),
+    'utf8'
+  );
   assert.match(appSource, /<input[\s\S]*?type="file"[\s\S]*?\bmultiple\b/);
   assert.match(appSource, /<IntakeQueueStrip[\s\S]*?onRemoveItem=\{handleRemoveQueueItem\}/);
-  assert.match(appSource, /Download All PNGs/);
+  assert.match(appSource, /exportLabels\.batchPng/);
+  assert.match(batchWorkflowSource, /Download All PNGs/);
   assert.match(appSource, /Crisp Barcode/);
   assert.match(appSource, /B&W Threshold/);
   assert.match(appSource, /releaseQueueItemResources/);
