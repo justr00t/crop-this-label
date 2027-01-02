@@ -1,4 +1,18 @@
+import {
+  DEFAULT_PRESET_ID,
+  getPresetById,
+  isSheetPreset
+} from './labelPresets.js';
+import { packDetectionsIntoSheets } from './sheetImposition.js';
+
 export const PDF_PAGE_BATCH_SIZE = 20;
+
+function resolvePreset(presetOrId) {
+  if (typeof presetOrId === 'string') {
+    return getPresetById(presetOrId);
+  }
+  return presetOrId || getPresetById(DEFAULT_PRESET_ID);
+}
 
 /**
  * Sorts detected label candidates either by ascending page order
@@ -67,36 +81,196 @@ export function sanitizeBaseFilename(sourceFileName) {
 }
 
 /**
- * Builds a descriptive PNG filename: <source-base>_p<pageNum>_label<index>.png
+ * Builds a descriptive PNG filename:
+ * - without preset: <source-base>_p<pageNum>_label<index>.png
+ * - with preset:    <source-base>_p<pageNum>_label<index>_<preset-slug>.png
  */
-export function buildLabelFilename(sourceFileName, pageNum = 1, labelIndex = 1) {
-  const base = sanitizeBaseFilename(sourceFileName);
-  const safePage = Math.max(1, Math.floor(Number(pageNum) || 1));
-  const safeIndex = Math.max(1, Math.floor(Number(labelIndex) || 1));
-  return `${base}_p${safePage}_label${safeIndex}.png`;
-}
-
-/**
- * Builds a descriptive single-label 4x6 PDF filename: <source-base>_p<pageNum>_label<index>.pdf
- */
-export function buildLabelPdfFilename(
+export function buildLabelFilename(
   sourceFileName,
   pageNum = 1,
-  labelIndex = 1
+  labelIndex = 1,
+  presetOrId = null
 ) {
   const base = sanitizeBaseFilename(sourceFileName);
   const safePage = Math.max(1, Math.floor(Number(pageNum) || 1));
   const safeIndex = Math.max(1, Math.floor(Number(labelIndex) || 1));
-  return `${base}_p${safePage}_label${safeIndex}.pdf`;
+  if (presetOrId) {
+    const preset = resolvePreset(presetOrId);
+    const slug = preset?.fileSlug || '4x6';
+    return `${base}_p${safePage}_label${safeIndex}_${slug}.png`;
+  }
+  return `${base}_p${safePage}_label${safeIndex}.png`;
 }
 
 /**
- * Builds a descriptive multi-label 4x6 PDF filename: <source-base>_<count>_labels_4x6.pdf
+ * Builds a descriptive single-label or single-sheet PDF filename:
+ * <source-base>_p<pageNum>_label<index>_<preset-slug>.pdf
  */
-export function buildBatchPdfFilename(sourceFileName, labelCount = 1) {
+export function buildLabelPdfFilename(
+  sourceFileName,
+  pageNum = 1,
+  labelIndex = 1,
+  presetOrId = DEFAULT_PRESET_ID
+) {
+  const base = sanitizeBaseFilename(sourceFileName);
+  const safePage = Math.max(1, Math.floor(Number(pageNum) || 1));
+  const safeIndex = Math.max(1, Math.floor(Number(labelIndex) || 1));
+  const preset = resolvePreset(presetOrId);
+  const slug = preset?.fileSlug || '4x6';
+  return `${base}_p${safePage}_label${safeIndex}_${slug}.pdf`;
+}
+
+/**
+ * Builds a descriptive multi-label PDF filename:
+ * - Thermal presets: <source-base>_<count>_labels_<preset-slug>.pdf
+ * - Sheet presets:   <source-base>_<sheetCount>_<sheet|sheets>_<preset-slug>.pdf
+ */
+export function buildBatchPdfFilename(
+  sourceFileName,
+  labelCount = 1,
+  presetOrId = DEFAULT_PRESET_ID,
+  sheetCount = null
+) {
   const base = sanitizeBaseFilename(sourceFileName);
   const safeCount = Math.max(1, Math.floor(Number(labelCount) || 1));
-  return `${base}_${safeCount}_labels_4x6.pdf`;
+  const preset = resolvePreset(presetOrId);
+  const slug = preset?.fileSlug || '4x6';
+
+  if (isSheetPreset(preset)) {
+    const slotsPerSheet = Math.max(1, Math.floor(Number(preset?.slots) || 1));
+    const safeSheets =
+      typeof sheetCount === 'number' && Number.isFinite(sheetCount) && sheetCount >= 1
+        ? Math.floor(sheetCount)
+        : Math.max(1, Math.ceil(safeCount / slotsPerSheet));
+    const sheetWord = safeSheets === 1 ? 'sheet' : 'sheets';
+    return `${base}_${safeSheets}_${sheetWord}_${slug}.pdf`;
+  }
+
+  return `${base}_${safeCount}_labels_${slug}.pdf`;
+}
+
+/**
+ * Plans a batch export across thermal roll or multi-up desktop sheet presets.
+ * For sheet presets, packs entries into multi-up sheet chunks via `packDetectionsIntoSheets`.
+ */
+export function planBatchExport(entries, presetOrId = DEFAULT_PRESET_ID) {
+  const preset = resolvePreset(presetOrId);
+  const list = Array.isArray(entries) ? entries : [];
+  const isSheet = isSheetPreset(preset);
+  const slotsPerSheet = isSheet
+    ? Math.max(1, Math.floor(Number(preset?.slots) || 1))
+    : 1;
+  const sheets = isSheet
+    ? packDetectionsIntoSheets(list, slotsPerSheet)
+    : list.map((item) => [item]);
+
+  return {
+    preset,
+    isSheet,
+    labelCount: list.length,
+    pageCount: sheets.length,
+    sheetCount: isSheet ? sheets.length : 0,
+    slotsPerSheet,
+    sheets
+  };
+}
+
+/**
+ * Formats preset-aware export button labels for single and multi-label toolbars.
+ */
+export function formatExportButtonLabels(
+  presetOrId = DEFAULT_PRESET_ID,
+  { totalReadyLabels = 1, totalPackedSheets = 1 } = {}
+) {
+  const preset = resolvePreset(presetOrId);
+  const isSheet = isSheetPreset(preset);
+  const shortLabel = preset?.shortLabel || '4×6';
+  const safeLabels = Math.max(1, Math.floor(Number(totalReadyLabels) || 1));
+  const safeSheets = Math.max(1, Math.floor(Number(totalPackedSheets) || 1));
+  const sheetWord = safeSheets === 1 ? 'Sheet' : 'Sheets';
+
+  return {
+    singlePdf: `Download ${shortLabel} PDF`,
+    singlePng: `Download ${shortLabel} PNG`,
+    singlePrint: isSheet ? `Print ${shortLabel}` : `Print ${shortLabel} Label`,
+    batchPdf: isSheet
+      ? `Download All (PDF · ${safeSheets} ${sheetWord})`
+      : 'Download All (PDF)',
+    batchPng: isSheet
+      ? `Download All PNGs (${safeSheets} ${sheetWord})`
+      : 'Download All PNGs',
+    batchPrint: isSheet
+      ? `Print All (${safeSheets} ${sheetWord})`
+      : `Print All (${safeLabels})`
+  };
+}
+
+/**
+ * Formats screen-reader live-region announcements for single-label / single-sheet PDF export.
+ */
+export function formatSinglePdfExportAnnouncement(
+  presetOrId = DEFAULT_PRESET_ID,
+  { isError = false } = {}
+) {
+  const preset = resolvePreset(presetOrId);
+  const shortLabel = preset?.shortLabel || '4×6';
+  const unit = isSheetPreset(preset) ? 'sheet' : 'label';
+  return isError
+    ? `Could not generate ${shortLabel} PDF ${unit}.`
+    : `Downloaded ${shortLabel} PDF ${unit}.`;
+}
+
+/**
+ * Formats screen-reader live-region announcements for multi-page batch PDF export.
+ */
+export function formatBatchPdfExportAnnouncement(
+  presetOrId = DEFAULT_PRESET_ID,
+  { labelCount = 1, sheetCount = null, isError = false } = {}
+) {
+  const preset = resolvePreset(presetOrId);
+  const shortLabel = preset?.shortLabel || '4×6';
+  if (isError) {
+    return `Could not generate multi-page ${shortLabel} PDF.`;
+  }
+
+  const safeLabels = Math.max(1, Math.floor(Number(labelCount) || 1));
+  if (isSheetPreset(preset)) {
+    const slotsPerSheet = Math.max(1, Math.floor(Number(preset?.slots) || 1));
+    const safeSheets =
+      typeof sheetCount === 'number' && Number.isFinite(sheetCount) && sheetCount >= 1
+        ? Math.floor(sheetCount)
+        : Math.max(1, Math.ceil(safeLabels / slotsPerSheet));
+    const sheetWord = safeSheets === 1 ? 'sheet' : 'sheets';
+    return `Downloaded ${safeLabels} labels across ${safeSheets} ${shortLabel} ${sheetWord} in one PDF file.`;
+  }
+
+  return `Downloaded ${safeLabels} labels in one ${shortLabel} PDF file.`;
+}
+
+/**
+ * Formats preset-aware export toast notification messages.
+ */
+export function formatExportToastMessage(
+  kind,
+  presetOrId = DEFAULT_PRESET_ID,
+  count = 1
+) {
+  const preset = resolvePreset(presetOrId);
+  const isSheet = isSheetPreset(preset);
+  const shortLabel = preset?.shortLabel || '4×6';
+  const safeCount = Math.max(1, Math.floor(Number(count) || 1));
+  const singularUnit = isSheet ? 'sheet' : 'label';
+  const pluralUnit = isSheet ? 'sheets' : 'labels';
+
+  if (kind === 'print') {
+    return safeCount > 1
+      ? `${safeCount} ${shortLabel} ${pluralUnit} sent to printer.`
+      : `${shortLabel} ${singularUnit} sent to printer.`;
+  }
+
+  return safeCount > 1
+    ? `${safeCount} ${shortLabel} ${pluralUnit} downloaded.`
+    : `${shortLabel} ${singularUnit} downloaded.`;
 }
 
 /**

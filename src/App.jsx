@@ -76,6 +76,11 @@ import {
   buildLabelFilename,
   buildLabelPdfFilename,
   buildBatchPdfFilename,
+  planBatchExport,
+  formatExportButtonLabels,
+  formatSinglePdfExportAnnouncement,
+  formatBatchPdfExportAnnouncement,
+  formatExportToastMessage,
   getBatchProgressSummary
 } from './utils/batchWorkflow';
 import {
@@ -377,14 +382,8 @@ function App() {
     if (toastDismissedInSessionRef.current) return;
     if (isExportToastSuppressed(readPreferences())) return;
 
-    const message =
-      kind === 'print'
-        ? count > 1
-          ? `${count} labels sent to printer.`
-          : '4×6 label sent to printer.'
-        : count > 1
-          ? `${count} label PNGs downloaded.`
-          : '4×6 label PNG downloaded.';
+    const currentPreset = getPresetById(presetIdRef.current);
+    const message = formatExportToastMessage(kind, currentPreset, count);
 
     setExportToast({ kind, message });
   }, []);
@@ -3958,7 +3957,8 @@ function App() {
           link.download = buildLabelFilename(
             queueItem.name,
             cand.pageNum || 1,
-            perFileIndex
+            perFileIndex,
+            currentPreset
           );
           link.click();
           if (cand.id) {
@@ -3973,7 +3973,9 @@ function App() {
         }
         if (downloadedEntries.length > 0 && !isStale()) {
           markLabelsState(downloadedEntries, { downloaded: true });
-          announce(`Downloaded ${downloadedEntries.length} label PNG files.`);
+          announce(
+            `Downloaded ${downloadedEntries.length} ${currentPreset.shortLabel} label PNG files.`
+          );
           triggerExportToast('download', downloadedEntries.length);
         }
       }
@@ -4016,17 +4018,22 @@ function App() {
       const filename = buildLabelPdfFilename(
         sourceFileName,
         activeCand?.pageNum || 1,
-        activeDetectionIndex + 1
+        activeDetectionIndex + 1,
+        currentPreset
       );
       triggerPdfDownload(pdfBytes, filename);
       if (activeCand?.id) {
         updateLabelState(activeCand.id, { downloaded: true });
       }
-      announce('Downloaded 4 by 6 PDF label.');
+      announce(formatSinglePdfExportAnnouncement(currentPreset));
       triggerExportToast('download', 1);
     } catch {
       if (!isStale()) {
-        announce('Could not generate 4 by 6 PDF label.');
+        announce(
+          formatSinglePdfExportAnnouncement(getPresetById(presetIdRef.current), {
+            isError: true
+          })
+        );
       }
     } finally {
       if (isMountedRef.current) {
@@ -4066,6 +4073,7 @@ function App() {
       const currentPreset = getPresetById(presetIdRef.current);
       const isSheet = isSheetPreset(currentPreset);
       const exportedEntries = [];
+      let packedSheetCount = null;
       let sources;
 
       if (isSheet) {
@@ -4073,10 +4081,9 @@ function App() {
           ...detection,
           queueItemId: queueItem?.id || activeQueueIdRef.current
         }));
-        const sheets = packDetectionsIntoSheets(
-          sheetSourceDetections,
-          currentPreset.slots
-        );
+        const exportPlan = planBatchExport(sheetSourceDetections, currentPreset);
+        const sheets = exportPlan.sheets;
+        packedSheetCount = exportPlan.sheetCount;
         const showGuides = showCutGuidesRef.current;
         const activeMargin = marginMmRef.current;
         const activeThermal = thermalPresetRef.current;
@@ -4142,19 +4149,28 @@ function App() {
       if (isStale()) return;
       const filename = buildBatchPdfFilename(
         sourceFileName,
-        targetEntries.length
+        targetEntries.length,
+        currentPreset,
+        packedSheetCount
       );
       triggerPdfDownload(pdfBytes, filename);
       if (exportedEntries.length > 0) {
         markLabelsState(exportedEntries, { downloaded: true });
       }
       announce(
-        `Downloaded ${targetEntries.length} labels in one 4 by 6 PDF file.`
+        formatBatchPdfExportAnnouncement(currentPreset, {
+          labelCount: targetEntries.length,
+          sheetCount: packedSheetCount
+        })
       );
-      triggerExportToast('download', targetEntries.length);
+      triggerExportToast('download', isSheet ? packedSheetCount || 1 : targetEntries.length);
     } catch {
       if (!isStale()) {
-        announce('Could not generate multi-page 4 by 6 PDF.');
+        announce(
+          formatBatchPdfExportAnnouncement(getPresetById(presetIdRef.current), {
+            isError: true
+          })
+        );
       }
     } finally {
       if (isMountedRef.current) {
@@ -4178,15 +4194,6 @@ function App() {
   const isMultiLabelBatch = totalReadyLabels >= 2;
   const isMultiCandidateFile = allDetections.length > 1;
   const isExportBusy = isPdfExporting || isBatchExporting;
-  const activeDownloadFilename = isMultiLabelBatch
-    ? buildBatchPdfFilename(sourceFileName, totalReadyLabels)
-    : activeCand
-      ? buildLabelFilename(
-          sourceFileName,
-          activeCand.pageNum || 1,
-          activeDetectionIndex + 1
-        )
-      : '';
   const activeSheetPosition = activeIsSheet
     ? findActiveQueueSheetPosition(flattenQueueReadyDetections(queue), {
         activeQueueId,
@@ -4201,6 +4208,25 @@ function App() {
   const activeSheetPageNum = activeIsSheet
     ? activeSheetPosition.sheetPageNum
     : 1;
+  const activeDownloadFilename = isMultiLabelBatch
+    ? buildBatchPdfFilename(
+        sourceFileName,
+        totalReadyLabels,
+        activePreset,
+        totalPackedSheets
+      )
+    : activeCand
+      ? buildLabelPdfFilename(
+          sourceFileName,
+          activeCand.pageNum || 1,
+          activeDetectionIndex + 1,
+          activePreset
+        )
+      : '';
+  const exportLabels = formatExportButtonLabels(activePreset, {
+    totalReadyLabels,
+    totalPackedSheets
+  });
   const fitModeLabel = activeIsSheet
     ? sheetPlacement === 'auto' && isMultiLabelBatch
       ? `AUTO-PACK · SHEET ${activeSheetPageNum}/${totalPackedSheets}`
@@ -5280,7 +5306,7 @@ function App() {
                   onClick={handleDownloadSingle}
                 >
                   <Download size={14} aria-hidden="true" />
-                  <span>Download 4×6 PNG</span>
+                  <span>{exportLabels.singlePng}</span>
                 </button>
               </div>
             </div>
@@ -5416,7 +5442,7 @@ function App() {
                         <span>
                           {isPdfExporting
                             ? 'Generating PDF…'
-                            : 'Download All (PDF)'}
+                            : exportLabels.batchPdf}
                         </span>
                       </button>
                       <button
@@ -5430,7 +5456,7 @@ function App() {
                         onClick={handleDownloadSinglePdf}
                       >
                         <Download size={15} />
-                        <span>Download 4×6 PDF</span>
+                        <span>{exportLabels.singlePdf}</span>
                       </button>
                       <button
                         type="button"
@@ -5443,7 +5469,7 @@ function App() {
                         onClick={handleDownloadSingle}
                       >
                         <Download size={15} />
-                        <span>Download 4×6 PNG</span>
+                        <span>{exportLabels.singlePng}</span>
                       </button>
                       <button
                         type="button"
@@ -5456,7 +5482,7 @@ function App() {
                         onClick={handleDownloadAll}
                       >
                         <Download size={15} />
-                        <span>Download All PNGs</span>
+                        <span>{exportLabels.batchPng}</span>
                       </button>
                       <button
                         type="button"
@@ -5472,11 +5498,7 @@ function App() {
                         <span>
                           {isBatchExporting
                             ? 'Preparing…'
-                            : activeIsSheet
-                              ? `Print All (${totalPackedSheets} ${
-                                  totalPackedSheets === 1 ? 'Sheet' : 'Sheets'
-                                })`
-                              : `Print All (${totalReadyLabels})`}
+                            : exportLabels.batchPrint}
                         </span>
                       </button>
                       <button
@@ -5490,7 +5512,7 @@ function App() {
                         }
                       >
                         <Printer size={15} />
-                        <span>Print 4×6 Label</span>
+                        <span>{exportLabels.singlePrint}</span>
                       </button>
                     </>
                   ) : (
@@ -5506,11 +5528,7 @@ function App() {
                         }
                       >
                         <Printer size={15} />
-                        <span>
-                          {activeIsSheet
-                            ? `Print ${activePreset.shortLabel}`
-                            : `Print ${activePreset.shortLabel} Label`}
-                        </span>
+                        <span>{exportLabels.singlePrint}</span>
                       </button>
                       <button
                         type="button"
@@ -5523,7 +5541,7 @@ function App() {
                         onClick={handleDownloadSingle}
                       >
                         <Download size={15} />
-                        <span>Download {activePreset.shortLabel} PNG</span>
+                        <span>{exportLabels.singlePng}</span>
                       </button>
                       <button
                         type="button"
@@ -5539,7 +5557,7 @@ function App() {
                         <span>
                           {isPdfExporting
                             ? 'Generating PDF…'
-                            : 'Download 4×6 PDF'}
+                            : exportLabels.singlePdf}
                         </span>
                       </button>
                     </>
