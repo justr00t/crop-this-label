@@ -20,9 +20,11 @@ import {
   computeCutLines,
   computeSlotLabelPlacement,
   packDetectionsIntoSheets,
+  packQueueLabelsIntoSheets,
   isWithinCanvasGuardrails,
   renderPresetToCanvas
 } from '../src/utils/sheetImposition.js';
+import { collectReadyLabels, QUEUE_STATUS } from '../src/utils/intakeQueue.js';
 import {
   DYNAMIC_PRINT_STYLE_ID,
   buildDynamicPrintCss,
@@ -309,6 +311,128 @@ test('packDetectionsIntoSheets chunks multi-label batches cleanly for 2-up and 4
     fourUp.map((sheet) => sheet.map((l) => l.id)),
     [['a', 'b', 'c', 'd'], ['e']]
   );
+});
+
+test('packQueueLabelsIntoSheets packs multi-file queues across 2-up and 4-up presets with active sheet index and filled slot count', () => {
+  const makeQueueItem = (id, detIds, status = QUEUE_STATUS.READY) => ({
+    id,
+    name: `${id}.png`,
+    status,
+    detections: detIds.map((detId, idx) => ({
+      id: detId,
+      pageIndex: idx,
+      pageNum: idx + 1,
+      pageWidth: 1200,
+      pageHeight: 1800,
+      boundingBox: [0, 0, 1200, 1800]
+    }))
+  });
+
+  // Two separate single-label files on Letter 2-up and Letter 4-up
+  const twoFiles = [
+    makeQueueItem('q-1', ['lbl-1']),
+    makeQueueItem('q-2', ['lbl-2'])
+  ];
+  const twoEntries = collectReadyLabels(twoFiles);
+
+  const twoOn2Up = packQueueLabelsIntoSheets(twoEntries, 2, {
+    activeQueueId: 'q-1',
+    activeLabelId: 'lbl-1'
+  });
+  assert.equal(twoOn2Up.totalLabels, 2);
+  assert.equal(twoOn2Up.totalSheets, 1);
+  assert.equal(twoOn2Up.activeSheetIndex, 0);
+  assert.equal(twoOn2Up.activeSheetPageNum, 1);
+  assert.equal(twoOn2Up.filledSlotCount, 2);
+  assert.deepEqual(
+    twoOn2Up.activeSheetChunk.map((d) => `${d.queueItemId}:${d.id}`),
+    ['q-1:lbl-1', 'q-2:lbl-2']
+  );
+
+  const twoOn4Up = packQueueLabelsIntoSheets(twoEntries, 4, {
+    activeQueueId: 'q-2',
+    activeLabelId: 'lbl-2'
+  });
+  assert.equal(twoOn4Up.totalSheets, 1);
+  assert.equal(twoOn4Up.activeSheetIndex, 0);
+  assert.equal(twoOn4Up.filledSlotCount, 2);
+
+  // Five separate single-label files (with non-ready entries skipped by collectReadyLabels)
+  const fiveFiles = [
+    makeQueueItem('q-1', ['lbl-1']),
+    makeQueueItem('q-err', ['lbl-err'], QUEUE_STATUS.ERROR),
+    makeQueueItem('q-2', ['lbl-2']),
+    makeQueueItem('q-3', ['lbl-3']),
+    makeQueueItem('q-4', ['lbl-4']),
+    makeQueueItem('q-5', ['lbl-5'])
+  ];
+  const fiveEntries = collectReadyLabels(fiveFiles);
+
+  // File #3 in 2-up -> sheet 2/3, 2 filled slots ([lbl-3, lbl-4])
+  const fiveOn2UpMid = packQueueLabelsIntoSheets(fiveEntries, 2, {
+    activeQueueId: 'q-3',
+    activeLabelId: 'lbl-3'
+  });
+  assert.equal(fiveOn2UpMid.totalLabels, 5);
+  assert.equal(fiveOn2UpMid.totalSheets, 3);
+  assert.equal(fiveOn2UpMid.activeSheetIndex, 1);
+  assert.equal(fiveOn2UpMid.activeSheetPageNum, 2);
+  assert.equal(fiveOn2UpMid.filledSlotCount, 2);
+  assert.deepEqual(
+    fiveOn2UpMid.activeSheetChunk.map((d) => d.id),
+    ['lbl-3', 'lbl-4']
+  );
+
+  // File #5 in 2-up -> trailing partial sheet 3/3, 1 filled slot ([lbl-5])
+  const fiveOn2UpLast = packQueueLabelsIntoSheets(fiveEntries, 2, {
+    activeQueueId: 'q-5',
+    activeLabelId: 'lbl-5'
+  });
+  assert.equal(fiveOn2UpLast.activeSheetIndex, 2);
+  assert.equal(fiveOn2UpLast.activeSheetPageNum, 3);
+  assert.equal(fiveOn2UpLast.filledSlotCount, 1);
+  assert.deepEqual(
+    fiveOn2UpLast.activeSheetChunk.map((d) => d.id),
+    ['lbl-5']
+  );
+
+  // File #5 in 4-up -> trailing partial sheet 2/2, 1 filled slot ([lbl-5])
+  const fiveOn4UpLast = packQueueLabelsIntoSheets(fiveEntries, 4, {
+    activeQueueId: 'q-5',
+    activeLabelId: 'lbl-5'
+  });
+  assert.equal(fiveOn4UpLast.totalSheets, 2);
+  assert.equal(fiveOn4UpLast.activeSheetIndex, 1);
+  assert.equal(fiveOn4UpLast.activeSheetPageNum, 2);
+  assert.equal(fiveOn4UpLast.filledSlotCount, 1);
+  assert.deepEqual(
+    fiveOn4UpLast.activeSheetChunk.map((d) => d.id),
+    ['lbl-5']
+  );
+
+  // Single-file fallback (1 label) and empty queue fallback
+  const singleFile = collectReadyLabels([makeQueueItem('q-only', ['lbl-only'])]);
+  const singlePlan = packQueueLabelsIntoSheets(singleFile, 2, {
+    activeQueueId: 'q-only',
+    activeLabelId: 'lbl-only'
+  });
+  assert.equal(singlePlan.totalLabels, 1);
+  assert.equal(singlePlan.totalSheets, 1);
+  assert.equal(singlePlan.activeSheetIndex, 0);
+  assert.equal(singlePlan.activeSheetPageNum, 1);
+  assert.equal(singlePlan.filledSlotCount, 1);
+  assert.deepEqual(
+    singlePlan.activeSheetChunk.map((d) => `${d.queueItemId}:${d.id}`),
+    ['q-only:lbl-only']
+  );
+
+  const emptyPlan = packQueueLabelsIntoSheets([], 4);
+  assert.equal(emptyPlan.totalLabels, 0);
+  assert.equal(emptyPlan.totalSheets, 1);
+  assert.equal(emptyPlan.activeSheetIndex, 0);
+  assert.equal(emptyPlan.activeSheetPageNum, 1);
+  assert.equal(emptyPlan.filledSlotCount, 0);
+  assert.deepEqual(emptyPlan.activeSheetChunk, []);
 });
 
 test('renderPresetToCanvas renders thermal presets and composed multi-up sheets with optional cut guides', () => {

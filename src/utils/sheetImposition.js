@@ -157,6 +157,107 @@ export function packDetectionsIntoSheets(detections, slotsPerSheet = 1) {
 }
 
 /**
+ * Packs flattened ready queue entries (from `collectReadyLabels`) or already-flattened
+ * detection objects into sheet chunks of size `slotsPerSheet` and resolves the active
+ * sheet index, chunk, total sheet count, and filled slot count for the active sheet.
+ */
+export function packQueueLabelsIntoSheets(
+  readyEntries,
+  slotsPerSheet = 1,
+  { activeQueueId = null, activeLabelId = null, fallbackIndex = 0 } = {}
+) {
+  const list = Array.isArray(readyEntries) ? readyEntries : [];
+  const perSheet = Math.max(1, Math.floor(Number(slotsPerSheet) || 1));
+
+  const flatDetections = [];
+  for (const entry of list) {
+    if (!entry) continue;
+    if (entry.detection) {
+      const queueItemId =
+        entry.queueItem?.id ?? entry.detection.queueItemId ?? null;
+      flatDetections.push({
+        ...entry.detection,
+        queueItemId
+      });
+    } else {
+      flatDetections.push(entry);
+    }
+  }
+
+  const totalLabels = flatDetections.length;
+  const sheets = packDetectionsIntoSheets(flatDetections, perSheet);
+  const totalSheets = Math.max(1, sheets.length);
+
+  if (totalLabels === 0) {
+    return {
+      flatDetections,
+      sheets,
+      globalIndex: 0,
+      activeSheetIndex: 0,
+      activeSheetPageNum: 1,
+      activeSheetChunk: [],
+      totalSheets: 1,
+      totalLabels: 0,
+      filledSlotCount: 0
+    };
+  }
+
+  let matchedIndex = -1;
+  if (activeLabelId) {
+    if (activeQueueId) {
+      matchedIndex = flatDetections.findIndex(
+        (cand) =>
+          cand?.id === activeLabelId && cand?.queueItemId === activeQueueId
+      );
+    }
+    if (matchedIndex < 0) {
+      matchedIndex = flatDetections.findIndex(
+        (cand) => cand?.id === activeLabelId
+      );
+    }
+  }
+
+  if (matchedIndex < 0 && activeQueueId) {
+    const safeFallback = Math.max(0, Math.floor(Number(fallbackIndex) || 0));
+    let withinQueueCount = 0;
+    for (let i = 0; i < totalLabels; i += 1) {
+      if (flatDetections[i]?.queueItemId === activeQueueId) {
+        if (withinQueueCount === safeFallback) {
+          matchedIndex = i;
+          break;
+        }
+        withinQueueCount += 1;
+      }
+    }
+  }
+
+  const globalIndex =
+    matchedIndex >= 0
+      ? matchedIndex
+      : Math.min(
+          totalLabels - 1,
+          Math.max(0, Math.floor(Number(fallbackIndex) || 0))
+        );
+  const activeSheetIndex = Math.min(
+    totalSheets - 1,
+    Math.floor(globalIndex / perSheet)
+  );
+  const activeSheetChunk = sheets[activeSheetIndex] || [];
+
+  return {
+    flatDetections,
+    sheets,
+    globalIndex,
+    activeSheetIndex,
+    activeSheetPageNum: activeSheetIndex + 1,
+    activeSheetChunk,
+    totalSheets,
+    totalLabels,
+    filledSlotCount: activeSheetChunk.length
+  };
+}
+
+/**
  * Validates that a preset's pixel dimensions obey browser canvas guardrails.
  */
 export function isWithinCanvasGuardrails(widthPx, heightPx) {
