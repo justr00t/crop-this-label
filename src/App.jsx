@@ -116,12 +116,11 @@ import {
   drawLabelInSheetSlot,
   drawSheetCutGuides,
   packDetectionsIntoSheets,
+  packQueueLabelsIntoSheets,
   renderPresetToCanvas
 } from './utils/sheetImposition';
 import {
   flattenReadySheetDetections,
-  flattenQueueReadyDetections,
-  findActiveQueueSheetPosition,
   resolveAutoPackSheet
 } from './utils/sheetQueue';
 import {
@@ -3686,9 +3685,8 @@ function App() {
       const printedEntries = [];
 
       if (isSheet) {
-        const sheetSourceDetections = flattenReadySheetDetections(readyEntries);
-        const sheets = packDetectionsIntoSheets(
-          sheetSourceDetections,
+        const { sheets } = packQueueLabelsIntoSheets(
+          readyEntries,
           currentPreset.slots
         );
         for (let sIdx = 0; sIdx < sheets.length; sIdx += 1) {
@@ -4022,11 +4020,15 @@ function App() {
       if (activeCand?.id) {
         updateLabelState(activeCand.id, { downloaded: true });
       }
-      announce('Downloaded 4 by 6 PDF label.');
+      announce(
+        isSheetPreset(currentPreset)
+          ? `Downloaded ${currentPreset.shortLabel} PDF sheet.`
+          : `Downloaded ${currentPreset.shortLabel} PDF label.`
+      );
       triggerExportToast('download', 1);
     } catch {
       if (!isStale()) {
-        announce('Could not generate 4 by 6 PDF label.');
+        announce('Could not generate PDF export.');
       }
     } finally {
       if (isMountedRef.current) {
@@ -4069,12 +4071,11 @@ function App() {
       let sources;
 
       if (isSheet) {
-        const sheetSourceDetections = targetEntries.map(({ queueItem, detection }) => ({
-          ...detection,
-          queueItemId: queueItem?.id || activeQueueIdRef.current
-        }));
-        const sheets = packDetectionsIntoSheets(
-          sheetSourceDetections,
+        const { sheets } = packQueueLabelsIntoSheets(
+          targetEntries.map(({ queueItem, detection }) => ({
+            queueItem: queueItem || { id: activeQueueIdRef.current },
+            detection
+          })),
           currentPreset.slots
         );
         const showGuides = showCutGuidesRef.current;
@@ -4149,12 +4150,12 @@ function App() {
         markLabelsState(exportedEntries, { downloaded: true });
       }
       announce(
-        `Downloaded ${targetEntries.length} labels in one 4 by 6 PDF file.`
+        `Downloaded ${targetEntries.length} labels in one ${currentPreset.shortLabel} PDF file.`
       );
       triggerExportToast('download', targetEntries.length);
     } catch {
       if (!isStale()) {
-        announce('Could not generate multi-page 4 by 6 PDF.');
+        announce('Could not generate multi-page PDF.');
       }
     } finally {
       if (isMountedRef.current) {
@@ -4187,19 +4188,21 @@ function App() {
           activeDetectionIndex + 1
         )
       : '';
-  const activeSheetPosition = activeIsSheet
-    ? findActiveQueueSheetPosition(flattenQueueReadyDetections(queue), {
+  const activeSheetPlan = activeIsSheet
+    ? packQueueLabelsIntoSheets(collectReadyLabels(queue), activePreset.slots, {
         activeQueueId,
         activeLabelId: activeCand?.id || null,
-        fallbackIndex: activeDetectionIndex,
-        slotsPerSheet: activePreset.slots
+        fallbackIndex: activeDetectionIndex
       })
     : null;
   const totalPackedSheets = activeIsSheet
-    ? activeSheetPosition.totalSheets
+    ? activeSheetPlan.totalSheets
     : 1;
   const activeSheetPageNum = activeIsSheet
-    ? activeSheetPosition.sheetPageNum
+    ? activeSheetPlan.activeSheetPageNum
+    : 1;
+  const activeSheetFilledSlots = activeIsSheet
+    ? activeSheetPlan.filledSlotCount
     : 1;
   const fitModeLabel = activeIsSheet
     ? sheetPlacement === 'auto' && isMultiLabelBatch
@@ -5187,7 +5190,7 @@ function App() {
                     aria-pressed={sheetPlacement === 'auto'}
                     onClick={handleAutoPackSelect}
                   >
-                    Auto-pack ({Math.min(totalReadyLabels, activePreset.slots)}/
+                    Auto-pack ({activeSheetFilledSlots}/
                     {activePreset.slots})
                   </button>
                 )}
@@ -5280,7 +5283,7 @@ function App() {
                   onClick={handleDownloadSingle}
                 >
                   <Download size={14} aria-hidden="true" />
-                  <span>Download 4×6 PNG</span>
+                  <span>Download {activePreset.shortLabel} PNG</span>
                 </button>
               </div>
             </div>
@@ -5430,7 +5433,7 @@ function App() {
                         onClick={handleDownloadSinglePdf}
                       >
                         <Download size={15} />
-                        <span>Download 4×6 PDF</span>
+                        <span>Download {activePreset.shortLabel} PDF</span>
                       </button>
                       <button
                         type="button"
@@ -5443,7 +5446,7 @@ function App() {
                         onClick={handleDownloadSingle}
                       >
                         <Download size={15} />
-                        <span>Download 4×6 PNG</span>
+                        <span>Download {activePreset.shortLabel} PNG</span>
                       </button>
                       <button
                         type="button"
@@ -5490,7 +5493,11 @@ function App() {
                         }
                       >
                         <Printer size={15} />
-                        <span>Print 4×6 Label</span>
+                        <span>
+                          {activeIsSheet
+                            ? `Print ${activePreset.shortLabel}`
+                            : `Print ${activePreset.shortLabel} Label`}
+                        </span>
                       </button>
                     </>
                   ) : (
@@ -5539,7 +5546,7 @@ function App() {
                         <span>
                           {isPdfExporting
                             ? 'Generating PDF…'
-                            : 'Download 4×6 PDF'}
+                            : `Download ${activePreset.shortLabel} PDF`}
                         </span>
                       </button>
                     </>

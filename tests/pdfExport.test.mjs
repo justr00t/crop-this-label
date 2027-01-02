@@ -449,10 +449,12 @@ test('batch PDF export on 2-up and 4-up sheet presets packs labels per page at L
 test('App.jsx exposes PDF export actions, preserves PNG/Print actions, and avoids object/embed tags', () => {
   const appSource = fs.readFileSync(path.join(repoRoot, 'src/App.jsx'), 'utf8');
 
-  assert.match(appSource, /Download 4×6 PDF/);
+  assert.match(appSource, /Download \{activePreset\.shortLabel\} PDF/);
+  assert.match(appSource, /Download \$\{activePreset\.shortLabel\} PDF/);
   assert.match(appSource, /Download All \(PDF\)/);
-  assert.match(appSource, /Download 4×6 PNG/);
-  assert.match(appSource, /Print 4×6 Label/);
+  assert.match(appSource, /Download \{activePreset\.shortLabel\} PNG/);
+  assert.match(appSource, /Print \$\{activePreset\.shortLabel\} Label/);
+  assert.match(appSource, /Print \$\{activePreset\.shortLabel\}`/);
   assert.match(appSource, /Generating PDF…/);
   assert.match(appSource, /sortDetections\(allDetections,\s*'page'\)/);
   assert.match(

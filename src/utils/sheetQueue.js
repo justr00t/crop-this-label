@@ -1,5 +1,5 @@
 import { collectReadyLabels } from './intakeQueue.js';
-import { packDetectionsIntoSheets } from './sheetImposition.js';
+import { packQueueLabelsIntoSheets } from './sheetImposition.js';
 
 /**
  * Flattens ready queue entries (from collectReadyLabels) into detection objects
@@ -44,66 +44,18 @@ export function findActiveQueueSheetPosition(
     slotsPerSheet = 1
   } = {}
 ) {
-  const list = Array.isArray(flatDetections) ? flatDetections : [];
-  const perSheet = Math.max(1, Math.floor(Number(slotsPerSheet) || 1));
-  const totalLabels = list.length;
-  const totalSheets = Math.max(1, Math.ceil(totalLabels / perSheet));
-
-  if (totalLabels === 0) {
-    return {
-      globalIndex: 0,
-      sheetIndex: 0,
-      sheetPageNum: 1,
-      totalSheets: 1,
-      totalLabels: 0
-    };
-  }
-
-  let matchedIndex = -1;
-  if (activeLabelId) {
-    if (activeQueueId) {
-      matchedIndex = list.findIndex(
-        (cand) =>
-          cand?.id === activeLabelId && cand?.queueItemId === activeQueueId
-      );
-    }
-    if (matchedIndex < 0) {
-      matchedIndex = list.findIndex((cand) => cand?.id === activeLabelId);
-    }
-  }
-
-  if (matchedIndex < 0 && activeQueueId) {
-    const safeFallback = Math.max(0, Math.floor(Number(fallbackIndex) || 0));
-    let withinQueueCount = 0;
-    for (let i = 0; i < list.length; i += 1) {
-      if (list[i]?.queueItemId === activeQueueId) {
-        if (withinQueueCount === safeFallback) {
-          matchedIndex = i;
-          break;
-        }
-        withinQueueCount += 1;
-      }
-    }
-  }
-
-  const globalIndex =
-    matchedIndex >= 0
-      ? matchedIndex
-      : Math.min(
-          totalLabels - 1,
-          Math.max(0, Math.floor(Number(fallbackIndex) || 0))
-        );
-  const sheetIndex = Math.min(
-    totalSheets - 1,
-    Math.floor(globalIndex / perSheet)
-  );
+  const plan = packQueueLabelsIntoSheets(flatDetections, slotsPerSheet, {
+    activeQueueId,
+    activeLabelId,
+    fallbackIndex
+  });
 
   return {
-    globalIndex,
-    sheetIndex,
-    sheetPageNum: sheetIndex + 1,
-    totalSheets,
-    totalLabels
+    globalIndex: plan.globalIndex,
+    sheetIndex: plan.activeSheetIndex,
+    sheetPageNum: plan.activeSheetPageNum,
+    totalSheets: plan.totalSheets,
+    totalLabels: plan.totalLabels
   };
 }
 
@@ -120,20 +72,25 @@ export function resolveAutoPackSheet(
     slotsPerSheet = 1
   } = {}
 ) {
-  const flatDetections = flattenQueueReadyDetections(queue);
-  const sheets = packDetectionsIntoSheets(flatDetections, slotsPerSheet);
-  const position = findActiveQueueSheetPosition(flatDetections, {
-    activeQueueId,
-    activeLabelId,
-    fallbackIndex,
-    slotsPerSheet
-  });
-  const chunk = sheets[position.sheetIndex] || [];
+  const plan = packQueueLabelsIntoSheets(
+    collectReadyLabels(queue),
+    slotsPerSheet,
+    {
+      activeQueueId,
+      activeLabelId,
+      fallbackIndex
+    }
+  );
 
   return {
-    flatDetections,
-    sheets,
-    chunk,
-    ...position
+    flatDetections: plan.flatDetections,
+    sheets: plan.sheets,
+    chunk: plan.activeSheetChunk,
+    globalIndex: plan.globalIndex,
+    sheetIndex: plan.activeSheetIndex,
+    sheetPageNum: plan.activeSheetPageNum,
+    totalSheets: plan.totalSheets,
+    totalLabels: plan.totalLabels,
+    filledSlotCount: plan.filledSlotCount
   };
 }

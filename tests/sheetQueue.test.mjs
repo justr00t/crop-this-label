@@ -361,8 +361,8 @@ test('App.jsx wires batch sheet PNG imposition in handleDownloadAll and queue-wi
   const rerenderBlock = appSource.slice(rerenderStart, rotateStart);
   assert.match(rerenderBlock, /resolveAutoPackSheet\(queueRef\.current,/);
 
-  // 3. Derived labels and Auto-pack button reflect totalReadyLabels and queue-wide sheet index
-  assert.match(appSource, /findActiveQueueSheetPosition\(flattenQueueReadyDetections\(queue\),/);
+  // 3. Derived labels and Auto-pack button reflect queue-wide sheet plan and active sheet filled slot count
+  assert.match(appSource, /packQueueLabelsIntoSheets\(collectReadyLabels\(queue\), activePreset\.slots,/);
   assert.match(appSource, /sheetPlacement === 'auto' && isMultiLabelBatch/);
-  assert.match(appSource, /Auto-pack \(\{Math\.min\(totalReadyLabels, activePreset\.slots\)\}\//);
+  assert.match(appSource, /Auto-pack \(\{activeSheetFilledSlots\}\//);
 });
