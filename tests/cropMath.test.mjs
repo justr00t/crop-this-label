@@ -8,14 +8,25 @@ import {
   MIN_CROP_SIZE,
   ASPECT_PORTRAIT,
   ASPECT_LANDSCAPE,
+  getPresetBaseAspect,
+  getPresetCropLabels,
+  detectCropOrientation,
   getTargetAspect,
   clampCropBox,
+  roundAndClampCropBox,
   createCenteredCropBox,
   moveCropBox,
   snapBoxToAspect,
   displayDeltaToSourceDelta,
   resizeCropBox
 } from '../src/utils/cropMath.js';
+import {
+  LABEL_PRESETS,
+  getPresetById,
+  isSheetPreset
+} from '../src/utils/labelPresets.js';
+import { AUTO_ORIENT_DEADBAND_RATIO } from '../src/utils/labelRenderer.js';
+import { computeSheetSlotRects } from '../src/utils/sheetImposition.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -134,6 +145,157 @@ test('displayDeltaToSourceDelta converts CSS pixel deltas to natural page pixels
   assert.equal(dy, 500);
 });
 
+test('getPresetBaseAspect computes exact portrait ratios for all thermal and sheet presets with 4:6 fallback', () => {
+  assert.equal(getPresetBaseAspect(null), ASPECT_PORTRAIT);
+  assert.equal(getPresetBaseAspect(undefined), ASPECT_PORTRAIT);
+
+  assert.ok(Math.abs(getPresetBaseAspect(getPresetById('4x6')) - 4 / 6) < 1e-6);
+  assert.ok(
+    Math.abs(getPresetBaseAspect(getPresetById('4x6.75')) - 1200 / 2025) < 1e-6
+  );
+  assert.ok(Math.abs(getPresetBaseAspect(getPresetById('4x4')) - 1) < 1e-6);
+  assert.ok(
+    Math.abs(getPresetBaseAspect(getPresetById('a6')) - 1181 / 1772) < 1e-6
+  );
+
+  for (const preset of LABEL_PRESETS) {
+    const baseAspect = getPresetBaseAspect(preset);
+    assert.ok(baseAspect > 0 && baseAspect <= 1);
+    if (isSheetPreset(preset)) {
+      const slot = computeSheetSlotRects(preset)[0];
+      const expected =
+        Math.min(slot.safeW, slot.safeH) / Math.max(slot.safeW, slot.safeH);
+      assert.ok(
+        Math.abs(baseAspect - expected) < 1e-6,
+        `Sheet preset ${preset.id} baseAspect mismatch: ${baseAspect} vs ${expected}`
+      );
+    } else {
+      const expected =
+        Math.min(preset.widthPx, preset.heightPx) /
+        Math.max(preset.widthPx, preset.heightPx);
+      assert.ok(
+        Math.abs(baseAspect - expected) < 1e-6,
+        `Thermal preset ${preset.id} baseAspect mismatch: ${baseAspect} vs ${expected}`
+      );
+    }
+  }
+});
+
+test('getPresetCropLabels formats dynamic header, lock toggle, and orientation chip copy', () => {
+  const fallback = getPresetCropLabels(null);
+  assert.equal(fallback.title, 'ADJUST 4×6 CROP');
+  assert.equal(fallback.lockButton, 'Lock 4×6 Ratio');
+  assert.equal(fallback.isSquare, false);
+  assert.equal(fallback.portraitChip, '4:6');
+  assert.equal(fallback.landscapeChip, '6:4');
+
+  const docTab = getPresetCropLabels(getPresetById('4x6.75'));
+  assert.equal(docTab.title, 'ADJUST 4×6.75 CROP');
+  assert.equal(docTab.lockButton, 'Lock 4×6.75 Ratio');
+  assert.equal(docTab.isSquare, false);
+  assert.equal(docTab.portraitChip, '4:6.75');
+  assert.equal(docTab.landscapeChip, '6.75:4');
+
+  const square = getPresetCropLabels(getPresetById('4x4'));
+  assert.equal(square.title, 'ADJUST 4×4 CROP');
+  assert.equal(square.lockButton, 'Lock 4×4 Ratio');
+  assert.equal(square.isSquare, true);
+
+  const sheet = getPresetCropLabels(getPresetById('letter-2up'));
+  assert.equal(sheet.title, 'ADJUST LETTER 2-UP CROP');
+  assert.equal(sheet.lockButton, 'Lock Letter 2-up Ratio');
+  assert.equal(sheet.isSquare, false);
+  assert.equal(sheet.portraitChip, 'Portrait');
+  assert.equal(sheet.landscapeChip, 'Landscape');
+});
+
+test('preset-aware getTargetAspect, createCenteredCropBox, resizeCropBox, and snapBoxToAspect preserve every preset ratio within 0.001', () => {
+  assert.equal(getTargetAspect('portrait'), ASPECT_PORTRAIT);
+  assert.equal(getTargetAspect('landscape'), ASPECT_LANDSCAPE);
+
+  for (const preset of LABEL_PRESETS) {
+    const baseAspect = getPresetBaseAspect(preset);
+    const portraitAspect = getTargetAspect('portrait', baseAspect);
+    const landscapeAspect = getTargetAspect('landscape', baseAspect);
+    assert.ok(Math.abs(portraitAspect - baseAspect) < 1e-6);
+    assert.ok(Math.abs(landscapeAspect - 1 / baseAspect) < 1e-6);
+
+    const centered = createCenteredCropBox(2550, 3300, 'portrait', 0.72, baseAspect);
+    assert.ok(
+      Math.abs(centered[2] / centered[3] - portraitAspect) < 1e-3,
+      `${preset.id} createCenteredCropBox broke aspect`
+    );
+
+    for (const handle of ['nw', 'n', 'ne', 'w', 'e', 'sw', 's', 'se']) {
+      const resized = resizeCropBox(centered, handle, 24, -18, 2550, 3300, {
+        lockAspect: true,
+        targetAspect: portraitAspect
+      });
+      assert.ok(
+        Math.abs(resized[2] / resized[3] - portraitAspect) < 1e-3,
+        `${preset.id} handle ${handle} broke portrait aspect`
+      );
+    }
+
+    const snapped = snapBoxToAspect([400, 500, 1000, 1000], portraitAspect, 2550, 3300);
+    assert.ok(
+      Math.abs(snapped[2] / snapped[3] - portraitAspect) < 1e-3,
+      `${preset.id} snapBoxToAspect broke portrait aspect`
+    );
+  }
+
+  // Specific regression checks: 4px nudge on 4x6.75 DocTab and 4x4 square
+  const docTabAspect = getPresetBaseAspect(getPresetById('4x6.75'));
+  const docTabNudged = resizeCropBox([300, 300, 1200, 2025], 'e', 4, 0, 2550, 3300, {
+    lockAspect: true,
+    targetAspect: getTargetAspect('portrait', docTabAspect)
+  });
+  assert.ok(Math.abs(docTabNudged[2] / docTabNudged[3] - docTabAspect) < 1e-3);
+  assert.ok(Math.abs(docTabNudged[2] - 1204) < 1e-3);
+
+  const squareAspect = getPresetBaseAspect(getPresetById('4x4'));
+  const squareNudged = resizeCropBox([300, 300, 1200, 1200], 'e', 4, 0, 2550, 3300, {
+    lockAspect: true,
+    targetAspect: getTargetAspect('portrait', squareAspect)
+  });
+  assert.ok(Math.abs(squareNudged[2] / squareNudged[3] - 1) < 1e-3);
+  assert.ok(Math.abs(squareNudged[3] - 1204) < 1e-3);
+});
+
+test('detectCropOrientation applies near-square deadband to prevent 1px jitter flips', () => {
+  assert.equal(AUTO_ORIENT_DEADBAND_RATIO, 1.08);
+  assert.equal(detectCropOrientation([675, 1050, 1200, 1200], 'portrait'), 'portrait');
+  assert.equal(detectCropOrientation([675, 1050, 1201, 1200], 'portrait'), 'portrait');
+  assert.equal(detectCropOrientation([675, 1050, 1200, 1201], 'landscape'), 'landscape');
+  assert.equal(detectCropOrientation([675, 1050, 1250, 1200], 'portrait'), 'portrait');
+  assert.equal(detectCropOrientation([675, 1050, 1080, 1000], 'portrait'), 'portrait');
+  assert.equal(detectCropOrientation([675, 1050, 1081, 1000], 'portrait'), 'landscape');
+  assert.equal(detectCropOrientation([675, 1050, 1001, 1000], 'portrait', 0.5), 'portrait');
+
+  // Clearly rectangular boxes still switch orientation cleanly
+  assert.equal(detectCropOrientation([100, 100, 600, 400], 'portrait'), 'landscape');
+  assert.equal(detectCropOrientation([100, 100, 400, 600], 'landscape'), 'portrait');
+  assert.equal(detectCropOrientation(null, 'landscape'), 'landscape');
+});
+
+test('roundAndClampCropBox produces strictly in-bounds integer coordinates after rounding', () => {
+  const edgeX = roundAndClampCropBox([100.5, 0, 899.5, 1000], 1000, 1000);
+  assert.deepEqual(edgeX, [100, 0, 900, 1000]);
+  assert.ok(edgeX.every(Number.isInteger));
+  assert.ok(edgeX[0] >= 0 && edgeX[1] >= 0);
+  assert.ok(edgeX[0] + edgeX[2] <= 1000 && edgeX[1] + edgeX[3] <= 1000);
+
+  const edgeY = roundAndClampCropBox([0, 100.5, 1000, 899.5], 1000, 1000);
+  assert.deepEqual(edgeY, [0, 100, 1000, 900]);
+  assert.ok(edgeY[0] + edgeY[2] <= 1000 && edgeY[1] + edgeY[3] <= 1000);
+
+  const clampedNegative = roundAndClampCropBox([-12.6, -5.4, 20.1, 2000.9], 1000, 1000);
+  assert.deepEqual(clampedNegative, [0, 0, MIN_CROP_SIZE, 1000]);
+
+  const tinyPage = roundAndClampCropBox([10.4, 10.6, 20.3, 20.7], 40, 50);
+  assert.deepEqual(tinyPage, [0, 0, 40, 50]);
+});
+
 test('ManualCropModal, App.jsx, and index.html expose required manual crop controls and a11y attributes', () => {
   const modalSource = fs.readFileSync(
     path.join(repoRoot, 'src/components/ManualCropModal.jsx'),
@@ -145,12 +307,17 @@ test('ManualCropModal, App.jsx, and index.html expose required manual crop contr
   assert.match(modalSource, /role="dialog"/);
   assert.match(modalSource, /aria-modal="true"/);
   assert.match(modalSource, /aria-labelledby="modal-crop-title"/);
-  assert.match(modalSource, /Lock 4×6 Ratio/);
+  assert.match(modalSource, /cropLabels\.title/);
+  assert.match(modalSource, /cropLabels\.lockButton/);
+  assert.match(modalSource, /!cropLabels\.isSquare/);
+  assert.match(modalSource, /detectCropOrientation\(/);
+  assert.match(modalSource, /roundAndClampCropBox\(/);
   assert.match(modalSource, /Freeform/);
   assert.match(modalSource, /Previous Page/);
   assert.match(modalSource, /Next Page/);
   assert.match(modalSource, /Escape/);
 
+  assert.match(appSource, /activePreset=\{activePreset\}/);
   assert.match(appSource, /<span>Crop Manually<\/span>/);
   assert.match(appSource, /<span>Adjust Crop<\/span>/);
   assert.match(appSource, /sheet-thumb sheet-thumb-btn/);

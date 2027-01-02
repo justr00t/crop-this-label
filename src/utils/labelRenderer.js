@@ -1,6 +1,7 @@
 export const LABEL_TARGET_WIDTH = 1200;
 export const LABEL_TARGET_HEIGHT = 1800;
 export const LABEL_DPI = 300;
+export const AUTO_ORIENT_DEADBAND_RATIO = 1.08;
 
 export const FIT_MODES = {
   FIT: 'fit',
@@ -14,6 +15,7 @@ export const THERMAL_PRESETS = {
 };
 
 export const MARGIN_OPTIONS_MM = [0, 2, 4];
+export const MIN_QUIET_ZONE_MM = 2;
 
 const IS_LITTLE_ENDIAN = (() => {
   const buffer = new ArrayBuffer(4);
@@ -72,6 +74,40 @@ export function marginMmToPixels(marginMm = 0, dpi = LABEL_DPI) {
 export function normalizeRotationDeg(deg = 0) {
   const numeric = Number.isFinite(deg) ? deg : 0;
   return ((numeric % 360) + 360) % 360;
+}
+
+/**
+ * Resolves automatic 90° clockwise rotation by matching source and target orientations.
+ * Skips rotation when either source or target aspect ratio is within the deadband
+ * (such as near-square detections or square presets like 4x4).
+ */
+export function resolveAutoOrientation(
+  srcW,
+  srcH,
+  targetW,
+  targetH,
+  deadbandRatio = AUTO_ORIENT_DEADBAND_RATIO
+) {
+  const safeSrcW = Number.isFinite(srcW) && srcW > 0 ? srcW : 1;
+  const safeSrcH = Number.isFinite(srcH) && srcH > 0 ? srcH : 1;
+  const safeTargetW = Number.isFinite(targetW) && targetW > 0 ? targetW : 1;
+  const safeTargetH = Number.isFinite(targetH) && targetH > 0 ? targetH : 1;
+  const safeDeadband =
+    Number.isFinite(deadbandRatio) && deadbandRatio >= 1
+      ? deadbandRatio
+      : AUTO_ORIENT_DEADBAND_RATIO;
+
+  const srcAspect = Math.max(safeSrcW, safeSrcH) / Math.min(safeSrcW, safeSrcH);
+  const targetAspect =
+    Math.max(safeTargetW, safeTargetH) / Math.min(safeTargetW, safeTargetH);
+
+  if (srcAspect <= safeDeadband || targetAspect <= safeDeadband) {
+    return 0;
+  }
+
+  const srcIsLandscape = safeSrcW > safeSrcH;
+  const targetIsLandscape = safeTargetW > safeTargetH;
+  return srcIsLandscape !== targetIsLandscape ? 90 : 0;
 }
 
 function applyThermalLut32Rounded(pixels32, lut32) {
@@ -227,13 +263,16 @@ export function applyThermalEnhancement(
 
 /**
  * Computes draw dimensions and rotation for rendering a cropped region [sx, sy, sw, sh]
- * onto a canonical portrait 4x6 canvas (default 1200x1800) with optional quiet-zone margin padding.
+ * onto a target canvas (default 1200x1800) with enforced quiet-zone padding.
  *
- * Wide detections (sw > sh) are automatically oriented 90° clockwise to portrait before
- * applying any user rotationDeg.
+ * Source crops are automatically oriented 90° clockwise to match the target printable
+ * orientation when both source and target fall outside the aspect-ratio deadband,
+ * before applying any user rotationDeg.
  * - 'fit' (default): uniform contain scaling preserving exact source aspect ratio with
- *   centered white margins so barcodes never stretch.
- * - 'fill': edge-to-edge scaling filling the printable area inside the margin.
+ *   at least MIN_QUIET_ZONE_MM (2 mm / 24 px at 300 DPI) of white quiet-zone padding,
+ *   honoring larger user-selected margins.
+ * - 'fill': uniform aspect-preserving contain scaling inside the minimum 2 mm quiet-zone
+ *   floor so label size is maximized without distorting barcodes or clipping quiet zones.
  */
 export function computeLabelDrawLayout({
   sw,
@@ -249,38 +288,35 @@ export function computeLabelDrawLayout({
   const safeTargetW = Math.max(1, Number.isFinite(targetWidth) ? targetWidth : LABEL_TARGET_WIDTH);
   const safeTargetH = Math.max(1, Number.isFinite(targetHeight) ? targetHeight : LABEL_TARGET_HEIGHT);
 
-  const marginPx = Math.min(
-    marginMmToPixels(marginMm),
-    Math.floor(Math.min(safeTargetW, safeTargetH) / 4)
-  );
-  const printableW = Math.max(1, safeTargetW - marginPx * 2);
-  const printableH = Math.max(1, safeTargetH - marginPx * 2);
+  const maxMarginPx = Math.floor(Math.min(safeTargetW, safeTargetH) / 4);
+  const minQuietZonePx = marginMmToPixels(MIN_QUIET_ZONE_MM);
+  const requestedMarginPx = marginMmToPixels(marginMm);
+  const effectiveMarginPx =
+    fitMode === FIT_MODES.FILL
+      ? Math.min(minQuietZonePx, maxMarginPx)
+      : Math.min(Math.max(requestedMarginPx, minQuietZonePx), maxMarginPx);
 
-  const baseRotation = safeSw > safeSh ? 90 : 0;
+  const printableW = Math.max(1, safeTargetW - effectiveMarginPx * 2);
+  const printableH = Math.max(1, safeTargetH - effectiveMarginPx * 2);
+
+  const baseRotation = resolveAutoOrientation(safeSw, safeSh, printableW, printableH);
   const totalRotation = normalizeRotationDeg(baseRotation + rotationDeg);
   const isQuarterTurn = totalRotation % 180 !== 0;
 
   const orientedWidth = isQuarterTurn ? safeSh : safeSw;
   const orientedHeight = isQuarterTurn ? safeSw : safeSh;
 
-  let drawW;
-  let drawH;
-  let scale;
-
-  if (fitMode === FIT_MODES.FILL) {
-    drawW = isQuarterTurn ? printableH : printableW;
-    drawH = isQuarterTurn ? printableW : printableH;
-    scale = Math.min(printableW / orientedWidth, printableH / orientedHeight);
-  } else {
-    scale = Math.min(printableW / orientedWidth, printableH / orientedHeight);
-    drawW = safeSw * scale;
-    drawH = safeSh * scale;
-  }
+  const scale = Math.min(printableW / orientedWidth, printableH / orientedHeight);
+  const scaleX = scale;
+  const scaleY = scale;
+  const drawW = safeSw * scaleX;
+  const drawH = safeSh * scaleY;
 
   return {
     canvasWidth: safeTargetW,
     canvasHeight: safeTargetH,
-    marginPx,
+    marginPx: effectiveMarginPx,
+    effectiveMarginPx,
     printableWidth: printableW,
     printableHeight: printableH,
     baseRotation,
@@ -288,16 +324,35 @@ export function computeLabelDrawLayout({
     isQuarterTurn,
     drawW,
     drawH,
-    scale
+    scale,
+    scaleX,
+    scaleY
   };
 }
 
 /**
- * Computes the clamped integer bounding box of the rotated drawn label content on the canvas.
- * Floors the origin and ceils the opposite edge so anti-aliased edge pixels are never clipped.
+ * Computes the clamped integer bounding box of rotated drawn label content within
+ * the provided clip bounds. Floors the origin and ceils the opposite edge so
+ * anti-aliased edge pixels are never clipped.
  */
-function computeDrawnContentRect(layout) {
-  const { drawW, drawH, totalRotation, canvasWidth, canvasHeight } = layout;
+export function computeDrawnContentRect({
+  drawW,
+  drawH,
+  totalRotation = 0,
+  centerX,
+  centerY,
+  boundsX = 0,
+  boundsY = 0,
+  boundsWidth,
+  boundsHeight,
+  canvasWidth,
+  canvasHeight
+}) {
+  const safeBoundsW = Number.isFinite(boundsWidth) ? boundsWidth : canvasWidth || 0;
+  const safeBoundsH = Number.isFinite(boundsHeight) ? boundsHeight : canvasHeight || 0;
+  const cx = Number.isFinite(centerX) ? centerX : boundsX + safeBoundsW / 2;
+  const cy = Number.isFinite(centerY) ? centerY : boundsY + safeBoundsH / 2;
+
   let bboxW;
   let bboxH;
   if (totalRotation % 180 === 0) {
@@ -314,15 +369,18 @@ function computeDrawnContentRect(layout) {
     bboxH = drawW * absSin + drawH * absCos;
   }
 
-  const cx = canvasWidth / 2;
-  const cy = canvasHeight / 2;
   const halfW = bboxW / 2;
   const halfH = bboxH / 2;
 
-  const x0 = Math.max(0, Math.min(canvasWidth, Math.floor(cx - halfW)));
-  const y0 = Math.max(0, Math.min(canvasHeight, Math.floor(cy - halfH)));
-  const x1 = Math.max(0, Math.min(canvasWidth, Math.ceil(cx + halfW)));
-  const y1 = Math.max(0, Math.min(canvasHeight, Math.ceil(cy + halfH)));
+  const minX = Math.max(0, Math.floor(boundsX));
+  const minY = Math.max(0, Math.floor(boundsY));
+  const maxX = Math.max(minX, Math.ceil(boundsX + safeBoundsW));
+  const maxY = Math.max(minY, Math.ceil(boundsY + safeBoundsH));
+
+  const x0 = Math.max(minX, Math.min(maxX, Math.floor(cx - halfW)));
+  const y0 = Math.max(minY, Math.min(maxY, Math.floor(cy - halfH)));
+  const x1 = Math.max(minX, Math.min(maxX, Math.ceil(cx + halfW)));
+  const y1 = Math.max(minY, Math.min(maxY, Math.ceil(cy + halfH)));
 
   return {
     x: x0,
@@ -330,6 +388,36 @@ function computeDrawnContentRect(layout) {
     width: Math.max(0, x1 - x0),
     height: Math.max(0, y1 - y0)
   };
+}
+
+/**
+ * Applies thermal enhancement strictly within the rotated drawn label bounds
+ * clamped to the provided region, leaving surrounding pixels (such as cut guides) untouched.
+ */
+export function applyThermalEnhancementToRegion(
+  ctx,
+  thermalPreset = THERMAL_PRESETS.ORIGINAL,
+  region
+) {
+  if (
+    !ctx ||
+    !region ||
+    thermalPreset === THERMAL_PRESETS.ORIGINAL ||
+    typeof ctx.getImageData !== 'function' ||
+    typeof ctx.putImageData !== 'function'
+  ) {
+    return null;
+  }
+
+  const rect = computeDrawnContentRect(region);
+  if (rect.width <= 0 || rect.height <= 0) {
+    return null;
+  }
+
+  const imageData = ctx.getImageData(rect.x, rect.y, rect.width, rect.height);
+  applyThermalEnhancement(imageData, thermalPreset);
+  ctx.putImageData(imageData, rect.x, rect.y);
+  return rect;
 }
 
 /**
@@ -387,23 +475,7 @@ export function renderCroppedLabelToCanvas(
   );
   ctx.restore();
 
-  if (
-    thermalPreset !== THERMAL_PRESETS.ORIGINAL &&
-    typeof ctx.getImageData === 'function' &&
-    typeof ctx.putImageData === 'function'
-  ) {
-    const rect = computeDrawnContentRect(layout);
-    if (rect.width > 0 && rect.height > 0) {
-      const imageData = ctx.getImageData(
-        rect.x,
-        rect.y,
-        rect.width,
-        rect.height
-      );
-      applyThermalEnhancement(imageData, thermalPreset);
-      ctx.putImageData(imageData, rect.x, rect.y);
-    }
-  }
+  applyThermalEnhancementToRegion(ctx, thermalPreset, layout);
 
   return layout;
 }

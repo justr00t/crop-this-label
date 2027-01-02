@@ -14,7 +14,7 @@ import {
   DETECTION_TARGET_SIZE,
   preprocessRgbaToNchw,
   getTopDetections
-} from '../src/workers/detectionPostprocess.js';
+} from '../src/utils/detectionPostProcess.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -437,7 +437,7 @@ async function runBenchmark() {
           surface.height / DETECTION_TARGET_SIZE,
           surface.width,
           surface.height,
-          letterbox
+          { letterbox, paddingRatio: 0, minPaddingPx: 0 }
         );
         const top = candidates[0] || null;
         resultByMode[mode] = {

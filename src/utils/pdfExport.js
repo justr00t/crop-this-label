@@ -125,24 +125,29 @@ async function producePngBytes(entry) {
   return pngBytes;
 }
 
-async function embedPngPage(pdfDoc, pngBytes) {
+function normalizePagePointDimension(value, fallback) {
+  const numeric = Number(value);
+  return Number.isFinite(numeric) && numeric > 0 ? numeric : fallback;
+}
+
+async function embedPngPage(pdfDoc, pngBytes, widthPt, heightPt) {
   const embeddedPng = await pdfDoc.embedPng(pngBytes);
-  const page = pdfDoc.addPage([LABEL_PDF_WIDTH_PT, LABEL_PDF_HEIGHT_PT]);
-  page.setMediaBox(0, 0, LABEL_PDF_WIDTH_PT, LABEL_PDF_HEIGHT_PT);
-  page.setCropBox(0, 0, LABEL_PDF_WIDTH_PT, LABEL_PDF_HEIGHT_PT);
+  const page = pdfDoc.addPage([widthPt, heightPt]);
+  page.setMediaBox(0, 0, widthPt, heightPt);
+  page.setCropBox(0, 0, widthPt, heightPt);
   page.drawImage(embeddedPng, {
     x: 0,
     y: 0,
-    width: LABEL_PDF_WIDTH_PT,
-    height: LABEL_PDF_HEIGHT_PT
+    width: widthPt,
+    height: heightPt
   });
 }
 
 /**
- * Builds a calibrated 4x6 (288 x 432 pt) PDF from one or more label sources.
+ * Builds a calibrated PDF with explicit physical point dimensions from one or more sources.
  *
  * Each entry in `sources` may be:
- * - an HTMLCanvasElement / OffscreenCanvas (typically 1200 x 1800 px)
+ * - an HTMLCanvasElement / OffscreenCanvas
  * - lossless PNG bytes (`Uint8Array`, `ArrayBuffer`, or `Blob`)
  * - an async producer `() => Promise<source | { canvas, clearAfterEmbed?: boolean, onPngEncoded?: (bytes: Uint8Array) => void } | null>`
  *
@@ -151,17 +156,24 @@ async function embedPngPage(pdfDoc, pngBytes) {
  * and PNG encoding run up to `concurrency` items ahead while embedding pages in strict
  * input index order.
  *
- * Every page sets both MediaBox and CropBox to [0, 0, 288, 432].
+ * Every page sets both MediaBox and CropBox to [0, 0, widthPt, heightPt].
  */
-export async function create4x6PdfFromSources(
+export async function createPdfFromSources(
   sources,
-  { concurrency = 1, yieldBetweenPages = false } = {}
+  {
+    widthPt = LABEL_PDF_WIDTH_PT,
+    heightPt = LABEL_PDF_HEIGHT_PT,
+    concurrency = 1,
+    yieldBetweenPages = false
+  } = {}
 ) {
   const list = Array.isArray(sources) ? sources : [];
   if (list.length === 0) {
     throw new Error('At least one label is required to create a PDF.');
   }
 
+  const pageWidthPt = normalizePagePointDimension(widthPt, LABEL_PDF_WIDTH_PT);
+  const pageHeightPt = normalizePagePointDimension(heightPt, LABEL_PDF_HEIGHT_PT);
   const maxConcurrency = Math.max(1, Math.floor(Number(concurrency) || 1));
   const { PDFDocument } = await loadPdfLib();
   const pdfDoc = await PDFDocument.create();
@@ -173,7 +185,7 @@ export async function create4x6PdfFromSources(
       if (!pngBytes || pngBytes.byteLength === 0) {
         continue;
       }
-      await embedPngPage(pdfDoc, pngBytes);
+      await embedPngPage(pdfDoc, pngBytes, pageWidthPt, pageHeightPt);
       pagesAdded += 1;
       if (yieldBetweenPages && i < list.length - 1) {
         await yieldToEventLoop();
@@ -220,7 +232,7 @@ export async function create4x6PdfFromSources(
       }
 
       try {
-        await embedPngPage(pdfDoc, pngBytes);
+        await embedPngPage(pdfDoc, pngBytes, pageWidthPt, pageHeightPt);
       } catch (embedErr) {
         aborted = true;
         await Promise.allSettled(inFlight.values());
@@ -240,6 +252,22 @@ export async function create4x6PdfFromSources(
   }
 
   return pdfDoc.save();
+}
+
+/**
+ * Backward-compatible wrapper that builds a calibrated 4x6 (288 x 432 pt) PDF
+ * from one or more label sources.
+ */
+export async function create4x6PdfFromSources(
+  sources,
+  { concurrency = 1, yieldBetweenPages = false } = {}
+) {
+  return createPdfFromSources(sources, {
+    widthPt: LABEL_PDF_WIDTH_PT,
+    heightPt: LABEL_PDF_HEIGHT_PT,
+    concurrency,
+    yieldBetweenPages
+  });
 }
 
 /**

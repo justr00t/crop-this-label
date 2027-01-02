@@ -1,10 +1,10 @@
 import * as ort from 'onnxruntime-web/wasm';
-import { createInferenceQueue } from './inferenceQueue.js';
 import {
   DETECTION_TARGET_SIZE,
   preprocessRgbaToNchw,
   getTopDetections
-} from './detectionPostprocess.js';
+} from '../utils/detectionPostProcess.js';
+import { createInferenceQueue } from './inferenceQueue.js';
 import {
   configureOrtWasmEnv,
   createSessionWithSimdFallback,
@@ -151,7 +151,7 @@ const inferenceQueue = createInferenceQueue({
         boxYRatio,
         outWidth,
         outHeight,
-        job.letterbox || null
+        { letterbox: job.letterbox || null }
       );
 
       self.postMessage({
