@@ -3,26 +3,109 @@ import { clearCanvas } from './pdfExport.js';
 export const MAX_FULL_PAGE_CANVAS_CACHE = 4;
 
 /**
- * Checks whether a croppedCache entry matches all 5 render parameters.
+ * Builds a canonical geometry fingerprint string for a detection using its
+ * pageIndex and normalized boundingBox coordinates. Any change to the page
+ * or crop box (for example via Manual Crop) yields a distinct fingerprint.
+ */
+export function buildCropGeometryFingerprint(detection) {
+  if (!detection || typeof detection !== 'object') return '';
+  const pageIndex = Number.isFinite(detection.pageIndex)
+    ? detection.pageIndex
+    : 0;
+  const bbox = Array.isArray(detection.boundingBox) ? detection.boundingBox : [];
+  if (bbox.length < 4) {
+    return `${pageIndex}:`;
+  }
+  const pageWidth =
+    Number.isFinite(detection.pageWidth) && detection.pageWidth > 0
+      ? detection.pageWidth
+      : 1;
+  const pageHeight =
+    Number.isFinite(detection.pageHeight) && detection.pageHeight > 0
+      ? detection.pageHeight
+      : 1;
+  const [x, y, w, h] = bbox;
+  const nx = (Number(x) || 0) / pageWidth;
+  const ny = (Number(y) || 0) / pageHeight;
+  const nw = (Number(w) || 0) / pageWidth;
+  const nh = (Number(h) || 0) / pageHeight;
+  return `${pageIndex}:${nx.toFixed(6)},${ny.toFixed(6)},${nw.toFixed(6)},${nh.toFixed(6)}`;
+}
+
+/**
+ * Creates a standardized croppedCache entry storing both the object URL and
+ * encoded PNG Blob alongside render settings and crop geometry fingerprint.
+ */
+export function createCropCacheEntry({
+  url,
+  blob = null,
+  rotationDeg = 0,
+  fitMode,
+  thermalPreset,
+  marginMm,
+  presetId,
+  geometryFingerprint = ''
+}) {
+  return {
+    url,
+    blob,
+    rotationDeg,
+    fitMode,
+    thermalPreset,
+    marginMm,
+    presetId,
+    geometryFingerprint
+  };
+}
+
+/**
+ * Checks whether a croppedCache entry has a valid URL and matches all 5 render
+ * parameters plus the crop geometry fingerprint.
  */
 export function matchesCroppedCacheEntry(entry, params) {
-  if (!entry || !params) return false;
+  if (!entry || !entry.url || !params) return false;
   return (
     entry.rotationDeg === params.rotationDeg &&
     entry.fitMode === params.fitMode &&
     entry.thermalPreset === params.thermalPreset &&
     entry.marginMm === params.marginMm &&
-    entry.presetId === params.presetId
+    entry.presetId === params.presetId &&
+    (entry.geometryFingerprint ?? '') === (params.geometryFingerprint ?? '')
   );
 }
 
 /**
- * Returns the cached cropped entry for `labelId` when it matches all 5 render parameters.
+ * Returns the cached cropped entry for `labelId` when it matches all 5 render
+ * parameters and the crop geometry fingerprint.
  */
 export function getMatchingCroppedCacheEntry(croppedCache, labelId, params) {
   if (!croppedCache || !labelId || !params) return null;
   const entry = croppedCache.get(labelId);
   return matchesCroppedCacheEntry(entry, params) ? entry : null;
+}
+
+/**
+ * Resolves the source to pass to create4x6PdfFromSources for single-PDF export.
+ * Uses the cached PNG Blob directly for matching single-label presets so cached
+ * revisits never export a stale canvas buffer or trigger redundant PNG encodes,
+ * falling back to processedCanvas when no matching cached Blob exists (e.g.
+ * sheet presets).
+ */
+export function resolveSinglePdfExportSource({
+  cachedEntry,
+  processedCanvas,
+  isSheet = false,
+  settings
+}) {
+  if (
+    !isSheet &&
+    cachedEntry &&
+    cachedEntry.blob &&
+    matchesCroppedCacheEntry(cachedEntry, settings)
+  ) {
+    return cachedEntry.blob;
+  }
+  return processedCanvas || null;
 }
 
 /**
