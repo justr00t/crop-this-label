@@ -1,4 +1,9 @@
 import * as ort from 'onnxruntime-web/wasm';
+import {
+  TARGET_SIZE,
+  preprocess,
+  getTopDetections
+} from './detectionPostprocess.js';
 import { createInferenceQueue } from './inferenceQueue.js';
 import {
   configureOrtWasmEnv,
@@ -19,7 +24,6 @@ const RAW_WASM_PATHS =
 const WASM_PATHS = resolveWasmPaths(RAW_WASM_PATHS, self.location.origin);
 configureOrtWasmEnv(ort.env.wasm, { wasmPaths: WASM_PATHS });
 
-const TARGET_SIZE = 640;
 let session = null;
 let sessionPromise = null;
 
@@ -220,105 +224,3 @@ self.onmessage = function (e) {
     pageIndex
   });
 };
-
-function preprocess(data, width, height) {
-  const pixelCount = TARGET_SIZE * TARGET_SIZE;
-  const tensorData = new Float32Array(3 * pixelCount);
-  const xRatio = width / TARGET_SIZE;
-  const yRatio = height / TARGET_SIZE;
-
-  if (width === TARGET_SIZE && height === TARGET_SIZE) {
-    const gOffset = pixelCount;
-    const bOffset = pixelCount * 2;
-    for (let i = 0, src = 0; i < pixelCount; i++, src += 4) {
-      tensorData[i] = data[src] / 255.0;
-      tensorData[gOffset + i] = data[src + 1] / 255.0;
-      tensorData[bOffset + i] = data[src + 2] / 255.0;
-    }
-    return [tensorData, xRatio, yRatio];
-  }
-
-  for (let y = 0; y < TARGET_SIZE; y++) {
-    for (let x = 0; x < TARGET_SIZE; x++) {
-      const srcX = Math.floor(x * xRatio);
-      const srcY = Math.floor(y * yRatio);
-      const srcIndex = (srcY * width + srcX) * 4;
-
-      const dR = 0 * pixelCount + y * TARGET_SIZE + x;
-      const dG = 1 * pixelCount + y * TARGET_SIZE + x;
-      const dB = 2 * pixelCount + y * TARGET_SIZE + x;
-
-      tensorData[dR] = data[srcIndex] / 255.0;
-      tensorData[dG] = data[srcIndex + 1] / 255.0;
-      tensorData[dB] = data[srcIndex + 2] / 255.0;
-    }
-  }
-  return [tensorData, xRatio, yRatio];
-}
-
-function getTopDetections(output, xRatio, yRatio, imgWidth, imgHeight) {
-  const numAnchors = 8400;
-  const candidates = [];
-
-  for (let i = 0; i < numAnchors; i++) {
-    const conf = output[4 * numAnchors + i];
-    if (conf > 0.15) {
-      const xc = output[0 * numAnchors + i];
-      const yc = output[1 * numAnchors + i];
-      const w = output[2 * numAnchors + i];
-      const h = output[3 * numAnchors + i];
-
-      let x1 = (xc - w / 2) * xRatio;
-      let y1 = (yc - h / 2) * yRatio;
-      let finalW = w * xRatio;
-      let finalH = h * yRatio;
-
-      const px = finalW * 0.01;
-      const py = finalH * 0.01;
-      x1 = Math.max(0, x1 - px);
-      y1 = Math.max(0, y1 - py);
-      finalW = Math.min(imgWidth - x1, finalW + px * 2);
-      finalH = Math.min(imgHeight - y1, finalH + py * 2);
-
-      candidates.push({
-        boundingBox: [
-          Math.floor(x1),
-          Math.floor(y1),
-          Math.floor(finalW),
-          Math.floor(finalH)
-        ],
-        confidence: conf,
-        pageWidth: imgWidth,
-        pageHeight: imgHeight
-      });
-    }
-  }
-
-  candidates.sort((a, b) => b.confidence - a.confidence);
-
-  const uniqueResults = [];
-  for (const cand of candidates) {
-    const isDuplicate = uniqueResults.some((res) => {
-      const xA = Math.max(cand.boundingBox[0], res.boundingBox[0]);
-      const yA = Math.max(cand.boundingBox[1], res.boundingBox[1]);
-      const xB = Math.min(
-        cand.boundingBox[0] + cand.boundingBox[2],
-        res.boundingBox[0] + res.boundingBox[2]
-      );
-      const yB = Math.min(
-        cand.boundingBox[1] + cand.boundingBox[3],
-        res.boundingBox[1] + res.boundingBox[3]
-      );
-      const interArea = Math.max(0, xB - xA) * Math.max(0, yB - yA);
-      const boxAArea = cand.boundingBox[2] * cand.boundingBox[3];
-      const boxBArea = res.boundingBox[2] * res.boundingBox[3];
-      const intersection = interArea / (boxAArea + boxBArea - interArea);
-      return intersection > 0.5;
-    });
-
-    if (!isDuplicate) uniqueResults.push(cand);
-    if (uniqueResults.length >= 3) break;
-  }
-
-  return uniqueResults;
-}
