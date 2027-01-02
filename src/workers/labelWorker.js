@@ -1,5 +1,9 @@
 import * as ort from 'onnxruntime-web/wasm';
-import { getTopDetections } from '../utils/detectionPostProcess.js';
+import {
+  DETECTION_TARGET_SIZE,
+  preprocessRgbaToNchw,
+  getTopDetections
+} from '../utils/detectionPostProcess.js';
 import { createInferenceQueue } from './inferenceQueue.js';
 import {
   configureOrtWasmEnv,
@@ -20,7 +24,7 @@ const RAW_WASM_PATHS =
 const WASM_PATHS = resolveWasmPaths(RAW_WASM_PATHS, self.location.origin);
 configureOrtWasmEnv(ort.env.wasm, { wasmPaths: WASM_PATHS });
 
-const TARGET_SIZE = 640;
+const TARGET_SIZE = DETECTION_TARGET_SIZE;
 let session = null;
 let sessionPromise = null;
 
@@ -112,7 +116,12 @@ const inferenceQueue = createInferenceQueue({
 
       if (!session) throw new Error('AI session not initialized.');
 
-      const [tensorData] = preprocess(job.imageData, job.width, job.height);
+      const [tensorData] = preprocessRgbaToNchw(
+        job.imageData,
+        job.width,
+        job.height,
+        TARGET_SIZE
+      );
       job.imageData = null;
       tensor = new ort.Tensor('float32', tensorData, [
         1,
@@ -141,7 +150,8 @@ const inferenceQueue = createInferenceQueue({
         boxXRatio,
         boxYRatio,
         outWidth,
-        outHeight
+        outHeight,
+        { letterbox: job.letterbox || null }
       );
 
       self.postMessage({
@@ -178,6 +188,7 @@ self.onmessage = function (e) {
     height,
     sourceWidth,
     sourceHeight,
+    letterbox,
     modelUrl,
     modelBuffer,
     pageIndex,
@@ -217,42 +228,8 @@ self.onmessage = function (e) {
     height,
     sourceWidth,
     sourceHeight,
+    letterbox: letterbox || null,
     modelBuffer,
     pageIndex
   });
 };
-
-function preprocess(data, width, height) {
-  const pixelCount = TARGET_SIZE * TARGET_SIZE;
-  const tensorData = new Float32Array(3 * pixelCount);
-  const xRatio = width / TARGET_SIZE;
-  const yRatio = height / TARGET_SIZE;
-
-  if (width === TARGET_SIZE && height === TARGET_SIZE) {
-    const gOffset = pixelCount;
-    const bOffset = pixelCount * 2;
-    for (let i = 0, src = 0; i < pixelCount; i++, src += 4) {
-      tensorData[i] = data[src] / 255.0;
-      tensorData[gOffset + i] = data[src + 1] / 255.0;
-      tensorData[bOffset + i] = data[src + 2] / 255.0;
-    }
-    return [tensorData, xRatio, yRatio];
-  }
-
-  for (let y = 0; y < TARGET_SIZE; y++) {
-    for (let x = 0; x < TARGET_SIZE; x++) {
-      const srcX = Math.floor(x * xRatio);
-      const srcY = Math.floor(y * yRatio);
-      const srcIndex = (srcY * width + srcX) * 4;
-
-      const dR = 0 * pixelCount + y * TARGET_SIZE + x;
-      const dG = 1 * pixelCount + y * TARGET_SIZE + x;
-      const dB = 2 * pixelCount + y * TARGET_SIZE + x;
-
-      tensorData[dR] = data[srcIndex] / 255.0;
-      tensorData[dG] = data[srcIndex + 1] / 255.0;
-      tensorData[dB] = data[srcIndex + 2] / 255.0;
-    }
-  }
-  return [tensorData, xRatio, yRatio];
-}

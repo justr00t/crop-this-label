@@ -6,11 +6,13 @@ import { fileURLToPath } from 'node:url';
 
 import {
   DETECTION_SIZE,
+  LETTERBOX_FILL_COLOR,
   MODAL_STAGE_MAX_HEIGHT,
   MODAL_PREVIEW_MIN_SCALE,
   MODAL_PREVIEW_MAX_SCALE,
   MODAL_PAGE_CACHE_LIMIT,
   computeDetectionScale,
+  computeLetterboxTransform,
   computeModalPreviewScale,
   getModalPageCacheEntry,
   setModalPageCacheEntry,
@@ -54,8 +56,10 @@ test('mapBoundingBoxToFullRes maps detection coordinates to 4x US Letter resolut
   assert.ok(Math.abs(sh - (300 * 3168) / 640) < 1e-6);
 });
 
-test('extractDetectionImageData extracts exactly 640x640 RGBA (1,638,400 bytes) and zeroes temp canvas', () => {
+test('extractDetectionImageData applies centered Ultralytics letterbox for portrait and landscape sources and zeroes temp canvas', () => {
   let lastCanvas = null;
+  let fillStyleUsed = null;
+  let fillRectArgs = null;
   let drawArgs = null;
   let getImageDataArgs = null;
 
@@ -70,7 +74,10 @@ test('extractDetectionImageData extracts exactly 640x640 RGBA (1,638,400 bytes) 
           assert.equal(kind, '2d');
           return {
             fillStyle: '',
-            fillRect() {},
+            fillRect(...args) {
+              fillStyleUsed = this.fillStyle;
+              fillRectArgs = args;
+            },
             drawImage(...args) {
               drawArgs = args;
             },
@@ -91,11 +98,42 @@ test('extractDetectionImageData extracts exactly 640x640 RGBA (1,638,400 bytes) 
   };
 
   try {
-    const fakeSource = { width: 494, height: 640 };
-    const imageData = extractDetectionImageData(fakeSource);
-    assert.deepEqual(drawArgs, [fakeSource, 0, 0, 640, 640]);
+    // Portrait US Letter detection canvas (494x640) -> scale=1, padX=73, padY=0
+    const portraitSource = { width: 494, height: 640 };
+    const portraitResult = extractDetectionImageData(portraitSource);
+    assert.equal(fillStyleUsed, LETTERBOX_FILL_COLOR);
+    assert.equal(LETTERBOX_FILL_COLOR, 'rgb(114, 114, 114)');
+    assert.deepEqual(fillRectArgs, [0, 0, 640, 640]);
+    assert.deepEqual(drawArgs, [portraitSource, 73, 0, 494, 640]);
     assert.deepEqual(getImageDataArgs, [0, 0, 640, 640]);
-    assert.equal(imageData.data.byteLength, 640 * 640 * 4);
+    assert.equal(portraitResult.imageData.data.byteLength, 640 * 640 * 4);
+    assert.deepEqual(portraitResult.letterbox, {
+      scale: 1,
+      padX: 73,
+      padY: 0,
+      targetSize: 640
+    });
+    assert.equal(lastCanvas.width, 0);
+    assert.equal(lastCanvas.height, 0);
+
+    // Landscape wide screenshot (2560x1080) -> scale=0.25, draw=640x270, padX=0, padY=185
+    const landscapeSource = { naturalWidth: 2560, naturalHeight: 1080, width: 800, height: 338 };
+    const landscapeResult = extractDetectionImageData(landscapeSource);
+    const expectedLb = computeLetterboxTransform(2560, 1080, 640);
+    assert.equal(fillStyleUsed, LETTERBOX_FILL_COLOR);
+    assert.deepEqual(drawArgs, [
+      landscapeSource,
+      expectedLb.padX,
+      expectedLb.padY,
+      expectedLb.drawWidth,
+      expectedLb.drawHeight
+    ]);
+    assert.deepEqual(landscapeResult.letterbox, {
+      scale: 0.25,
+      padX: 0,
+      padY: 185,
+      targetSize: 640
+    });
     assert.equal(lastCanvas.width, 0);
     assert.equal(lastCanvas.height, 0);
   } finally {
@@ -113,11 +151,16 @@ test('App.jsx uses transferable postMessage for init and infer without per-page 
     'Worker init must post modelUrl directly to the worker'
   );
 
-  // Verify infer transfers imageData.data.buffer and does not include modelBuffer
+  // Verify infer transfers imageData.data.buffer, forwards letterbox, and does not include modelBuffer
   const inferMatch = appSource.match(
     /worker\.postMessage\(\s*\{[^{}]*type:\s*'infer'[^{}]*\},\s*\[imageData\.data\.buffer\]\s*\)/
   );
   assert.ok(inferMatch, 'Worker infer must transfer [imageData.data.buffer]');
+  assert.match(
+    inferMatch[0],
+    /\bletterbox\b/,
+    'Worker infer payload must forward letterbox metadata'
+  );
   assert.doesNotMatch(
     inferMatch[0],
     /modelBuffer/,

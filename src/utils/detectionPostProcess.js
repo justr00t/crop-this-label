@@ -1,3 +1,4 @@
+export const DETECTION_TARGET_SIZE = 640;
 export const DEFAULT_NUM_ANCHORS = 8400;
 export const DEFAULT_CONFIDENCE_THRESHOLD = 0.15;
 export const DEFAULT_IOU_THRESHOLD = 0.5;
@@ -6,6 +7,60 @@ export const DEFAULT_MAX_DETECTIONS = 8;
 export const DEFAULT_PADDING_RATIO = 0.015;
 export const DEFAULT_MIN_PADDING_PX = 2;
 export const DEFAULT_MIN_BOX_SIZE_PX = 4;
+
+/**
+ * Converts RGBA pixel data into a normalized [1, 3, targetSize, targetSize] CHW
+ * Float32Array suitable for the ONNX YOLOv8 label detector.
+ */
+export function preprocessRgbaToNchw(
+  data,
+  width,
+  height,
+  targetSize = DETECTION_TARGET_SIZE
+) {
+  const pixelCount = targetSize * targetSize;
+  const tensorData = new Float32Array(3 * pixelCount);
+  const xRatio = width / targetSize;
+  const yRatio = height / targetSize;
+
+  if (width === targetSize && height === targetSize) {
+    const gOffset = pixelCount;
+    const bOffset = pixelCount * 2;
+    for (let i = 0, src = 0; i < pixelCount; i++, src += 4) {
+      tensorData[i] = data[src] / 255.0;
+      tensorData[gOffset + i] = data[src + 1] / 255.0;
+      tensorData[bOffset + i] = data[src + 2] / 255.0;
+    }
+    return [tensorData, xRatio, yRatio];
+  }
+
+  for (let y = 0; y < targetSize; y++) {
+    for (let x = 0; x < targetSize; x++) {
+      const srcX = Math.floor(x * xRatio);
+      const srcY = Math.floor(y * yRatio);
+      const srcIndex = (srcY * width + srcX) * 4;
+
+      const dR = 0 * pixelCount + y * targetSize + x;
+      const dG = 1 * pixelCount + y * targetSize + x;
+      const dB = 2 * pixelCount + y * targetSize + x;
+
+      tensorData[dR] = data[srcIndex] / 255.0;
+      tensorData[dG] = data[srcIndex + 1] / 255.0;
+      tensorData[dB] = data[srcIndex + 2] / 255.0;
+    }
+  }
+  return [tensorData, xRatio, yRatio];
+}
+
+function hasValidLetterbox(letterbox) {
+  return Boolean(
+    letterbox &&
+      Number.isFinite(letterbox.scale) &&
+      letterbox.scale > 0 &&
+      Number.isFinite(letterbox.padX) &&
+      Number.isFinite(letterbox.padY)
+  );
+}
 
 /**
  * Computes the area of a bounding box [x, y, w, h], returning 0 for invalid or
@@ -142,19 +197,22 @@ export function getTopDetections(
     maxDetections = DEFAULT_MAX_DETECTIONS,
     paddingRatio = DEFAULT_PADDING_RATIO,
     minPaddingPx = DEFAULT_MIN_PADDING_PX,
-    minBoxSize = DEFAULT_MIN_BOX_SIZE_PX
+    minBoxSize = DEFAULT_MIN_BOX_SIZE_PX,
+    letterbox = null
   } = {}
 ) {
+  const useLetterbox = hasValidLetterbox(letterbox);
   if (
     !output ||
     typeof output.length !== 'number' ||
     !Number.isFinite(numAnchors) ||
     numAnchors <= 0 ||
     output.length < numAnchors * 5 ||
-    !Number.isFinite(xRatio) ||
-    !Number.isFinite(yRatio) ||
-    xRatio <= 0 ||
-    yRatio <= 0 ||
+    (!useLetterbox &&
+      (!Number.isFinite(xRatio) ||
+        !Number.isFinite(yRatio) ||
+        xRatio <= 0 ||
+        yRatio <= 0)) ||
     !Number.isFinite(imgWidth) ||
     !Number.isFinite(imgHeight) ||
     imgWidth <= 0 ||
@@ -189,8 +247,23 @@ export function getTopDetections(
       continue;
     }
 
-    const rawW = w * xRatio;
-    const rawH = h * yRatio;
+    let rawX1;
+    let rawY1;
+    let rawW;
+    let rawH;
+    if (useLetterbox) {
+      const { scale, padX, padY } = letterbox;
+      rawX1 = (xc - w / 2 - padX) / scale;
+      rawY1 = (yc - h / 2 - padY) / scale;
+      rawW = w / scale;
+      rawH = h / scale;
+    } else {
+      rawX1 = (xc - w / 2) * xRatio;
+      rawY1 = (yc - h / 2) * yRatio;
+      rawW = w * xRatio;
+      rawH = h * yRatio;
+    }
+
     if (
       !Number.isFinite(rawW) ||
       !Number.isFinite(rawH) ||
@@ -202,12 +275,10 @@ export function getTopDetections(
       continue;
     }
 
-    const rawX1 = (xc - w / 2) * xRatio;
-    const rawY1 = (yc - h / 2) * yRatio;
     const rawX2 = rawX1 + rawW;
     const rawY2 = rawY1 + rawH;
 
-    // Reject boxes completely outside the page bounds
+    // Reject boxes completely outside the page bounds (including gray letterbox bars)
     if (
       rawX2 <= 0 ||
       rawY2 <= 0 ||
