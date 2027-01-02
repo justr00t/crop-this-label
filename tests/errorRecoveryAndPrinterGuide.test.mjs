@@ -154,12 +154,18 @@ test('PrinterGuideDrawer implements ARIA dialog, Escape/focus trap, and 4x6 ther
 test('App.jsx exposes PrinterGuideDrawer from masthead, export-group, and error-callout with Report a missed label link', () => {
   const appSource = fs.readFileSync(path.join(repoRoot, 'src/App.jsx'), 'utf8');
 
-  assert.match(appSource, /import \{ PrinterGuideDrawer \} from '\.\/components\/PrinterGuideDrawer'/);
+  assert.match(
+    appSource,
+    /const PrinterGuideDrawer = lazy\(\(\) =>[\s\S]*?import\('\.\/components\/PrinterGuideDrawer'\)/
+  );
   assert.match(appSource, /<span>Report a missed label<\/span>/);
   assert.match(appSource, /className="error-recovery-tips"/);
   assert.match(appSource, /openPrinterGuide\(e\.currentTarget\)/);
   assert.match(appSource, /className="kraft-btn export-setup-btn"/);
-  assert.match(appSource, /printerGuideOpen && \(\s*<PrinterGuideDrawer onClose=\{closePrinterGuide\} \/>\s*\)/);
+  assert.match(
+    appSource,
+    /printerGuideOpen && \(\s*<Suspense fallback=\{null\}>\s*<PrinterGuideDrawer onClose=\{closePrinterGuide\} \/>\s*<\/Suspense>\s*\)/
+  );
   assert.match(appSource, /printerGuideTriggerRef\.current/);
 });
 

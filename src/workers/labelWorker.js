@@ -1,59 +1,199 @@
 import * as ort from 'onnxruntime-web/wasm';
+import { createInferenceQueue } from './inferenceQueue.js';
 import {
   configureOrtWasmEnv,
-  createSessionWithSimdFallback
+  createSessionWithSimdFallback,
+  resolveWasmPaths,
+  selectWasmBinaryUrl
 } from './wasmConfig.js';
 
-const WASM_PATHS = new URL('/ort/', self.location.origin).href;
+/* global __ORT_WASM_PATHS__ */
+const RAW_WASM_PATHS =
+  typeof __ORT_WASM_PATHS__ !== 'undefined'
+    ? __ORT_WASM_PATHS__
+    : {
+        'ort-wasm.wasm': '/ort/ort-wasm.wasm',
+        'ort-wasm-simd.wasm': '/ort/ort-wasm-simd.wasm'
+      };
+
+const WASM_PATHS = resolveWasmPaths(RAW_WASM_PATHS, self.location.origin);
 configureOrtWasmEnv(ort.env.wasm, { wasmPaths: WASM_PATHS });
 
 const TARGET_SIZE = 640;
 let session = null;
 let sessionPromise = null;
-let inferQueue = Promise.resolve();
 
-async function initSession(modelBuffer, { disableSimd = false } = {}) {
+async function initSession(input, options = {}) {
   if (session) return session;
   if (!sessionPromise) {
-    if (!modelBuffer) {
+    const isLegacyBuffer =
+      input instanceof ArrayBuffer || ArrayBuffer.isView(input);
+    const modelBuffer = isLegacyBuffer ? input : input?.modelBuffer;
+    const modelUrl = isLegacyBuffer ? undefined : input?.modelUrl;
+    const disableSimd = Boolean(
+      isLegacyBuffer ? options.disableSimd : (input?.disableSimd ?? options.disableSimd)
+    );
+
+    if (!modelBuffer && !modelUrl) {
       throw new Error('AI session not initialized.');
     }
     if (disableSimd) {
       ort.env.wasm.simd = false;
     }
-    const modelUint8 = new Uint8Array(modelBuffer);
-    sessionPromise = createSessionWithSimdFallback(ort, modelUint8, {
-      executionProviders: ['wasm'],
-      graphOptimizationLevel: 'all'
-    })
-      .then((created) => {
-        session = created;
-        return created;
-      })
-      .catch((err) => {
-        sessionPromise = null;
-        throw err;
+
+    sessionPromise = (async () => {
+      let modelUint8;
+
+      if (modelBuffer) {
+        modelUint8 =
+          modelBuffer instanceof Uint8Array
+            ? modelBuffer
+            : new Uint8Array(modelBuffer);
+      } else {
+        const resolvedModelUrl = new URL(modelUrl, self.location.origin).href;
+        const selectedWasmUrl = selectWasmBinaryUrl(WASM_PATHS, { disableSimd });
+
+        const modelFetchPromise = fetch(resolvedModelUrl, {
+          credentials: 'same-origin'
+        }).then((response) => {
+          if (!response.ok) {
+            throw new Error(
+              `Failed to load label detection model (HTTP ${response.status}).`
+            );
+          }
+          return response.arrayBuffer();
+        });
+
+        const wasmWarmPromise = selectedWasmUrl
+          ? fetch(selectedWasmUrl, { credentials: 'same-origin' })
+              .then((response) => (response.ok ? response.arrayBuffer() : null))
+              .catch(() => null)
+          : Promise.resolve(null);
+
+        const [fetchedModelBuffer] = await Promise.all([
+          modelFetchPromise,
+          wasmWarmPromise
+        ]);
+        modelUint8 = new Uint8Array(fetchedModelBuffer);
+      }
+
+      const created = await createSessionWithSimdFallback(ort, modelUint8, {
+        executionProviders: ['wasm'],
+        graphOptimizationLevel: 'all'
       });
+      session = created;
+      return created;
+    })().catch((err) => {
+      sessionPromise = null;
+      throw err;
+    });
   }
   return sessionPromise;
 }
+
+const inferenceQueue = createInferenceQueue({
+  async executeJob(job, { isCancelled, yieldToEventLoop }) {
+    let tensor = null;
+    try {
+      if (isCancelled(job.runId)) {
+        return;
+      }
+
+      if (!session && job.modelBuffer) {
+        await initSession(job.modelBuffer);
+      } else if (sessionPromise) {
+        await sessionPromise;
+      }
+
+      if (isCancelled(job.runId)) {
+        return;
+      }
+
+      if (!session) throw new Error('AI session not initialized.');
+
+      const [tensorData] = preprocess(job.imageData, job.width, job.height);
+      job.imageData = null;
+      tensor = new ort.Tensor('float32', tensorData, [
+        1,
+        3,
+        TARGET_SIZE,
+        TARGET_SIZE
+      ]);
+
+      const results = await session.run({ images: tensor });
+
+      await yieldToEventLoop();
+
+      if (isCancelled(job.runId)) {
+        return;
+      }
+
+      const output = results[Object.keys(results)[0]].data;
+
+      const outWidth = job.sourceWidth || job.width;
+      const outHeight = job.sourceHeight || job.height;
+      const boxXRatio = outWidth / TARGET_SIZE;
+      const boxYRatio = outHeight / TARGET_SIZE;
+
+      const candidates = getTopDetections(
+        output,
+        boxXRatio,
+        boxYRatio,
+        outWidth,
+        outHeight
+      );
+
+      self.postMessage({
+        type: 'success',
+        requestId: job.requestId,
+        payload: { candidates, pageIndex: job.pageIndex }
+      });
+    } catch (error) {
+      if (isCancelled(job.runId)) {
+        return;
+      }
+      self.postMessage({
+        type: 'error',
+        requestId: job.requestId,
+        message: error?.message || 'Detection Error',
+        pageIndex: job.pageIndex
+      });
+    } finally {
+      if (tensor) {
+        tensor.dispose();
+      }
+    }
+  }
+});
 
 self.onmessage = function (e) {
   const {
     type,
     requestId,
+    runId,
+    minValidRunId,
     imageData,
     width,
     height,
     sourceWidth,
     sourceHeight,
+    modelUrl,
     modelBuffer,
     pageIndex,
     disableSimd
   } = e.data;
 
+  if (type === 'cancel') {
+    inferenceQueue.cancel(minValidRunId);
+    return;
+  }
+
   if (type === 'init') {
-    initSession(modelBuffer, { disableSimd: Boolean(disableSimd) })
+    initSession({
+      modelUrl,
+      modelBuffer,
+      disableSimd: Boolean(disableSimd)
+    })
       .then(() => {
         self.postMessage({ type: 'init-success', requestId });
       })
@@ -68,57 +208,17 @@ self.onmessage = function (e) {
     return;
   }
 
-  const runInference = async () => {
-    try {
-      if (!session && modelBuffer) {
-        await initSession(modelBuffer);
-      } else if (sessionPromise) {
-        await sessionPromise;
-      }
-
-      if (!session) throw new Error('AI session not initialized.');
-
-      const [tensorData] = preprocess(imageData, width, height);
-      const tensor = new ort.Tensor('float32', tensorData, [
-        1,
-        3,
-        TARGET_SIZE,
-        TARGET_SIZE
-      ]);
-
-      const results = await session.run({ images: tensor });
-      const output = results[Object.keys(results)[0]].data;
-
-      const outWidth = sourceWidth || width;
-      const outHeight = sourceHeight || height;
-      const boxXRatio = outWidth / TARGET_SIZE;
-      const boxYRatio = outHeight / TARGET_SIZE;
-
-      const candidates = getTopDetections(
-        output,
-        boxXRatio,
-        boxYRatio,
-        outWidth,
-        outHeight
-      );
-      tensor.dispose();
-
-      self.postMessage({
-        type: 'success',
-        requestId,
-        payload: { candidates, pageIndex }
-      });
-    } catch (error) {
-      self.postMessage({
-        type: 'error',
-        requestId,
-        message: error?.message || 'Detection Error',
-        pageIndex
-      });
-    }
-  };
-
-  inferQueue = inferQueue.then(runInference, runInference);
+  inferenceQueue.enqueue({
+    requestId,
+    runId,
+    imageData,
+    width,
+    height,
+    sourceWidth,
+    sourceHeight,
+    modelBuffer,
+    pageIndex
+  });
 };
 
 function preprocess(data, width, height) {

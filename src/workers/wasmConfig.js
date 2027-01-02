@@ -17,6 +17,36 @@ export function supportsWasmSimd(webAssembly = globalThis.WebAssembly) {
   }
 }
 
+export function resolveWasmPaths(wasmPaths, origin) {
+  if (typeof wasmPaths === 'string') {
+    return new URL(wasmPaths, origin).href;
+  }
+  if (wasmPaths && typeof wasmPaths === 'object') {
+    const resolved = {};
+    for (const [key, value] of Object.entries(wasmPaths)) {
+      resolved[key] = new URL(value, origin).href;
+    }
+    return resolved;
+  }
+  return wasmPaths;
+}
+
+export function selectWasmBinaryUrl(
+  wasmPaths,
+  { disableSimd = false, webAssembly = globalThis.WebAssembly } = {}
+) {
+  const useSimd = !disableSimd && supportsWasmSimd(webAssembly);
+  const fileName = useSimd ? 'ort-wasm-simd.wasm' : 'ort-wasm.wasm';
+
+  if (typeof wasmPaths === 'string') {
+    return `${wasmPaths}${fileName}`;
+  }
+  if (wasmPaths && typeof wasmPaths === 'object') {
+    return wasmPaths[fileName] || null;
+  }
+  return null;
+}
+
 export function configureOrtWasmEnv(
   wasmEnv,
   { wasmPaths, disableSimd = false, webAssembly = globalThis.WebAssembly } = {}

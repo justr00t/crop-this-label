@@ -4,6 +4,8 @@ import {
   WASM_SIMD_PROBE_BYTES,
   configureOrtWasmEnv,
   createSessionWithSimdFallback,
+  resolveWasmPaths,
+  selectWasmBinaryUrl,
   supportsWasmSimd
 } from './wasmConfig.js';
 
@@ -140,4 +142,71 @@ test('createSessionWithSimdFallback does not retry when SIMD was already disable
     /scalar failure/
   );
   assert.equal(attempts, 1);
+});
+
+test('resolveWasmPaths resolves string prefixes and object maps against origin', () => {
+  assert.equal(
+    resolveWasmPaths('/ort/', 'https://cropthislabel.com'),
+    'https://cropthislabel.com/ort/'
+  );
+
+  assert.deepEqual(
+    resolveWasmPaths(
+      {
+        'ort-wasm.wasm': '/ort/ort-wasm-11111111.wasm',
+        'ort-wasm-simd.wasm': '/ort/ort-wasm-simd-22222222.wasm'
+      },
+      'https://cropthislabel.com'
+    ),
+    {
+      'ort-wasm.wasm': 'https://cropthislabel.com/ort/ort-wasm-11111111.wasm',
+      'ort-wasm-simd.wasm':
+        'https://cropthislabel.com/ort/ort-wasm-simd-22222222.wasm'
+    }
+  );
+});
+
+test('selectWasmBinaryUrl selects SIMD or scalar WASM URL based on support and disableSimd', () => {
+  const hashedMap = {
+    'ort-wasm.wasm': 'https://cropthislabel.com/ort/ort-wasm-11111111.wasm',
+    'ort-wasm-simd.wasm':
+      'https://cropthislabel.com/ort/ort-wasm-simd-22222222.wasm'
+  };
+
+  assert.equal(
+    selectWasmBinaryUrl(hashedMap, {
+      webAssembly: { validate: () => true }
+    }),
+    'https://cropthislabel.com/ort/ort-wasm-simd-22222222.wasm'
+  );
+
+  assert.equal(
+    selectWasmBinaryUrl(hashedMap, {
+      webAssembly: { validate: () => false }
+    }),
+    'https://cropthislabel.com/ort/ort-wasm-11111111.wasm'
+  );
+
+  assert.equal(
+    selectWasmBinaryUrl(hashedMap, {
+      disableSimd: true,
+      webAssembly: { validate: () => true }
+    }),
+    'https://cropthislabel.com/ort/ort-wasm-11111111.wasm'
+  );
+
+  assert.equal(
+    selectWasmBinaryUrl('https://cropthislabel.com/ort/', {
+      webAssembly: { validate: () => true }
+    }),
+    'https://cropthislabel.com/ort/ort-wasm-simd.wasm'
+  );
+
+  assert.equal(
+    selectWasmBinaryUrl('https://cropthislabel.com/ort/', {
+      disableSimd: true,
+      webAssembly: { validate: () => true }
+    }),
+    'https://cropthislabel.com/ort/ort-wasm.wasm'
+  );
 });
