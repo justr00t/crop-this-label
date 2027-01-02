@@ -7,12 +7,14 @@ import { fileURLToPath } from 'node:url';
 import {
   LABEL_TARGET_WIDTH,
   LABEL_TARGET_HEIGHT,
+  AUTO_ORIENT_DEADBAND_RATIO,
   FIT_MODES,
   THERMAL_PRESETS,
   MARGIN_OPTIONS_MM,
   marginMmToPixels,
   applyThermalEnhancement,
   normalizeRotationDeg,
+  resolveAutoOrientation,
   computeLabelDrawLayout,
   renderCroppedLabelToCanvas
 } from '../src/utils/labelRenderer.js';
@@ -84,6 +86,81 @@ test('computeLabelDrawLayout auto-rotates wide bounding boxes to portrait and pr
   assert.equal(layout.drawW, 1800);
   assert.equal(layout.drawH, 900);
   assert.equal(layout.drawW / layout.drawH, 1600 / 800);
+});
+
+test('resolveAutoOrientation respects aspect deadband, square targets, matching orientations, and invalid inputs', () => {
+  assert.equal(AUTO_ORIENT_DEADBAND_RATIO, 1.08);
+
+  // Near-square source jitter inside deadband skips rotation on portrait and landscape targets
+  assert.equal(resolveAutoOrientation(1001, 1000, 1200, 1800), 0);
+  assert.equal(resolveAutoOrientation(1080, 1000, 1200, 1800), 0);
+  assert.equal(resolveAutoOrientation(1000, 1080, 1800, 1200), 0);
+
+  // Just outside deadband rotates only when source and target orientations differ
+  assert.equal(resolveAutoOrientation(1081, 1000, 1200, 1800), 90);
+  assert.equal(resolveAutoOrientation(1081, 1000, 1800, 1200), 0);
+  assert.equal(resolveAutoOrientation(1000, 1081, 1800, 1200), 90);
+  assert.equal(resolveAutoOrientation(1000, 1081, 1200, 1800), 0);
+
+  // Square or near-square targets skip rotation regardless of source orientation
+  assert.equal(resolveAutoOrientation(1600, 800, 1200, 1200), 0);
+  assert.equal(resolveAutoOrientation(800, 1600, 1200, 1200), 0);
+  assert.equal(resolveAutoOrientation(1600, 800, 1050, 1000), 0);
+
+  // Non-finite / non-positive dimensions clamp to 1, invalid deadbandRatio < 1 falls back to default
+  assert.equal(resolveAutoOrientation(NaN, 1000, 1200, 1800), 0);
+  assert.equal(resolveAutoOrientation(0, -10, 1200, 1800), 0);
+  assert.equal(resolveAutoOrientation(1600, 800, Infinity, 1800), 90);
+  assert.equal(resolveAutoOrientation(1600, 800, Infinity, Infinity), 0);
+  assert.equal(resolveAutoOrientation(1001, 1000, 1200, 1800, 0.5), 0);
+  assert.equal(resolveAutoOrientation(1001, 1000, 1200, 1800, NaN), 0);
+  assert.equal(resolveAutoOrientation(1001, 1000, 1200, 1800, 1), 90);
+});
+
+test('computeLabelDrawLayout skips rotation for near-square jitter on 4x6, wide crops on 4x4, and landscape crops on landscape targets', () => {
+  // Near-square 1001x1000 jitter on 4x6 portrait target must not flip 90°
+  const nearSquare4x6 = computeLabelDrawLayout({
+    sw: 1001,
+    sh: 1000,
+    rotationDeg: 0,
+    fitMode: FIT_MODES.FIT,
+    targetWidth: 1200,
+    targetHeight: 1800
+  });
+  assert.equal(nearSquare4x6.baseRotation, 0);
+  assert.equal(nearSquare4x6.totalRotation, 0);
+  assert.equal(nearSquare4x6.isQuarterTurn, false);
+
+  // Wide 1600x800 crop on square 4x4 (1200x1200) target stays unrotated
+  const wideOn4x4 = computeLabelDrawLayout({
+    sw: 1600,
+    sh: 800,
+    rotationDeg: 0,
+    fitMode: FIT_MODES.FIT,
+    targetWidth: 1200,
+    targetHeight: 1200
+  });
+  assert.equal(wideOn4x4.baseRotation, 0);
+  assert.equal(wideOn4x4.totalRotation, 0);
+  assert.equal(wideOn4x4.isQuarterTurn, false);
+  assert.equal(wideOn4x4.drawW, 1200);
+  assert.equal(wideOn4x4.drawH, 600);
+
+  // Landscape 1800x1200 crop on landscape 1800x1200 target stays at 0° with full 1.0 scale
+  const landscapeOnLandscape = computeLabelDrawLayout({
+    sw: 1800,
+    sh: 1200,
+    rotationDeg: 0,
+    fitMode: FIT_MODES.FIT,
+    targetWidth: 1800,
+    targetHeight: 1200
+  });
+  assert.equal(landscapeOnLandscape.baseRotation, 0);
+  assert.equal(landscapeOnLandscape.totalRotation, 0);
+  assert.equal(landscapeOnLandscape.isQuarterTurn, false);
+  assert.equal(landscapeOnLandscape.scale, 1);
+  assert.equal(landscapeOnLandscape.drawW, 1800);
+  assert.equal(landscapeOnLandscape.drawH, 1200);
 });
 
 test('computeLabelDrawLayout scales edge-to-edge in Fill 4x6 mode for both portrait and rotated crops', () => {
