@@ -225,6 +225,6 @@ test('labelWorker.js and App.jsx wire runId cancellation and warm worker reuse o
   );
   assert.match(
     appSource,
-    /handleCancelProcessing[\s\S]*?startModelInitialization\(\{\s*force:\s*true,\s*focusOnReady:\s*true\s*\}\)/
+    /handleCancelProcessing[\s\S]*?startModelInitialization\(\{\s*force:\s*true\s*\}\)/
   );
 });

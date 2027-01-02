@@ -164,18 +164,6 @@ export function useWorkbenchAccessibility(status) {
     const userInitiatedReset = userInitiatedResetRef.current;
     userInitiatedResetRef.current = false;
 
-    if (prevStatus === 'loading' && status === 'ready') {
-      cancelPendingAnnouncement();
-      cancelScheduledFrameRef.current = scheduleNextFrame(() => {
-        cancelScheduledFrameRef.current = null;
-        const readyMsg =
-          'Label cropper ready. Drop or select a shipping label file.';
-        currentAnnouncementRef.current = readyMsg;
-        setAnnouncement(readyMsg);
-      });
-      return;
-    }
-
     const targetKey = resolveFocusTargetKey({
       prevStatus,
       nextStatus: status,
@@ -204,7 +192,7 @@ export function useWorkbenchAccessibility(status) {
     if (targetEl && typeof targetEl.focus === 'function') {
       targetEl.focus();
     }
-  }, [status, cancelPendingAnnouncement]);
+  }, [status]);
 
   return {
     announcement,

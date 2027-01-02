@@ -227,7 +227,8 @@ function App() {
     initialPrefsRef.current = readPrintPreferences();
   }
 
-  const [status, setStatus] = useState('loading');
+  const [status, setStatus] = useState('ready');
+  const [modelStatus, setModelStatus] = useState('warming');
   const [theme, setTheme] = useState(
     () => document.documentElement.getAttribute('data-theme') || 'light'
   );
@@ -1832,7 +1833,7 @@ function App() {
   );
 
   const startModelInitialization = useCallback(
-    async ({ force = false, focusOnReady = false } = {}) => {
+    async ({ force = false } = {}) => {
       if (!force && modelInitInFlightRef.current) {
         return;
       }
@@ -1840,7 +1841,7 @@ function App() {
       const initRunId = ++modelInitRunIdRef.current;
       modelInitInFlightRef.current = true;
       setErrorMessage(null);
-      setStatus('loading');
+      setModelStatus('warming');
 
       spawnWorker();
       const readyPromise = workerReadyPromiseRef.current;
@@ -1853,10 +1854,7 @@ function App() {
           return;
         }
         modelInitInFlightRef.current = false;
-        if (focusOnReady) {
-          markUserReset();
-        }
-        setStatus('ready');
+        setModelStatus('ready');
       } catch (err) {
         if (
           err?.name === 'AbortError' ||
@@ -1865,14 +1863,39 @@ function App() {
           return;
         }
         modelInitInFlightRef.current = false;
+        activeRunIdRef.current += 1;
+        processedImageSeqRef.current += 1;
+        rejectPendingWorkerRequests();
+        scanningQueueIdRef.current = null;
+        activeQueueIdRef.current = null;
+        setActiveQueueId(null);
+        queueRef.current = [];
+        setQueue([]);
+        releaseCroppedCache();
+        clearProcessedOutput();
+        setOriginalImage(null);
+        allDetectionsRef.current = [];
+        setAllDetections([]);
+        detectionIndexRef.current = 0;
+        setDetectionIndex(0);
+        releaseDocumentResources();
         pendingFileRef.current = null;
         setIntakeNotice(null);
+        setModelStatus('error');
         announce('');
         setErrorMessage(formatDetectorError(err));
+        statusRef.current = 'model-error';
         setStatus('model-error');
       }
     },
-    [spawnWorker, markUserReset, announce]
+    [
+      spawnWorker,
+      rejectPendingWorkerRequests,
+      releaseCroppedCache,
+      clearProcessedOutput,
+      releaseDocumentResources,
+      announce
+    ]
   );
 
   useEffect(() => {
@@ -1993,15 +2016,18 @@ function App() {
   }, [clearWorkingState, markUserReset, announce]);
 
   const handleRetryModelLoad = useCallback(() => {
-    if (modelInitInFlightRef.current || statusRef.current === 'loading') {
+    if (modelInitInFlightRef.current) {
       return;
     }
     activeRunIdRef.current += 1;
     clearWorkingState();
     setSourceFileName('Waiting for file');
+    markUserReset();
+    statusRef.current = 'ready';
+    setStatus('ready');
     announce('Retrying label detector initialization.');
-    startModelInitialization({ focusOnReady: true });
-  }, [clearWorkingState, announce, startModelInitialization]);
+    startModelInitialization();
+  }, [clearWorkingState, markUserReset, announce, startModelInitialization]);
 
   const handleCancelProcessing = useCallback(() => {
     activeRunIdRef.current += 1;
@@ -2012,12 +2038,16 @@ function App() {
     setSourceFileName('Waiting for file');
     if (workerRef.current && !workerInitFailedRef.current) {
       markUserReset();
+      statusRef.current = 'ready';
       setStatus('ready');
       announce('Scanning cancelled. Ready for a new shipping label file.');
       return;
     }
+    markUserReset();
+    statusRef.current = 'ready';
+    setStatus('ready');
     announce('Scanning cancelled. Reloading label detector.');
-    startModelInitialization({ force: true, focusOnReady: true });
+    startModelInitialization({ force: true });
   }, [
     rejectPendingWorkerRequests,
     clearWorkingState,
@@ -2494,8 +2524,8 @@ function App() {
 
   const pumpQueue = useCallback(() => {
     if (
-      statusRef.current === 'loading' ||
       statusRef.current === 'model-error' ||
+      workerInitFailedRef.current ||
       scanningQueueIdRef.current !== null ||
       isAppendingChunkRef.current
     ) {
@@ -2673,16 +2703,6 @@ function App() {
 
       queueRef.current = nextQueue;
       setQueue(nextQueue);
-
-      if (currentStatus === 'loading') {
-        pendingFileRef.current = files[0];
-        announce(
-          addedEntries.length === 1
-            ? '1 file queued. It will start cropping automatically once the label detector finishes loading.'
-            : `${addedEntries.length} files queued. They will start cropping automatically once the label detector finishes loading.`
-        );
-        return;
-      }
 
       const currentActive = nextQueue.find(
         (q) => q.id === activeQueueIdRef.current
@@ -4300,8 +4320,8 @@ function App() {
   const intakeMeta =
     status === 'model-error'
       ? 'Detector offline'
-      : status === 'loading'
-        ? 'Loading detector...'
+      : status === 'ready' && modelStatus === 'warming'
+        ? 'Warming up detector...'
         : sourceFileName;
 
   const activeErrorCategory =
