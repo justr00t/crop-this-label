@@ -12,6 +12,7 @@ import {
   MAX_PRESET_CANVAS_PIXELS,
   isSheetPreset
 } from './labelPresets.js';
+import { isDrawableCanvasSource } from './pdfPipeline.js';
 
 const CUT_GUIDE_STROKE = '#9b958e';
 const CUT_GUIDE_LINE_WIDTH = 2;
@@ -229,7 +230,7 @@ export function drawLabelInSheetSlot(
     thermalPreset = THERMAL_PRESETS.ORIGINAL
   } = {}
 ) {
-  if (!ctx || !preset || !cropSpec || !cropSpec.source) return null;
+  if (!ctx || !preset || !cropSpec || !isDrawableCanvasSource(cropSpec.source)) return null;
   const slots = computeSheetSlotRects(preset);
   const clampedIdx = Math.max(0, Math.min(slots.length - 1, Math.floor(slotIndex || 0)));
   const slot = slots[clampedIdx];
@@ -358,6 +359,10 @@ export function renderPresetToCanvas(
     if (placement) {
       placements.push(placement);
     }
+  }
+
+  if (placements.length === 0) {
+    return null;
   }
 
   if (showCutGuides) {

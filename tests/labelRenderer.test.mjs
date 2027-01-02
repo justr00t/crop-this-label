@@ -678,3 +678,32 @@ test('applyThermalEnhancement LUT matches reference formula accurately and suppo
   applyThermalEnhancement({ data: oddLen }, THERMAL_PRESETS.THRESHOLD);
   assert.deepEqual(Array.from(oddLen), [0, 0, 0, 255, 255, 255, 255, 255, 77, 88]);
 });
+
+test('renderCroppedLabelToCanvas returns null without calling drawImage when source canvas is zeroed (0x0) or unloaded', () => {
+  const zeroedCanvasSource = { width: 0, height: 0 };
+  const halfZeroedSource = { width: 2448, height: 0 };
+  const brokenImageSource = { naturalWidth: 0, naturalHeight: 0, width: 400, height: 600 };
+
+  for (const invalidSource of [zeroedCanvasSource, halfZeroedSource, brokenImageSource]) {
+    const targetCanvas = createMockCanvas();
+    const result = renderCroppedLabelToCanvas(
+      targetCanvas,
+      { source: invalidSource, sx: 0, sy: 0, sw: 800, sh: 1200 },
+      { fitMode: FIT_MODES.FIT }
+    );
+    assert.equal(result, null);
+    assert.equal(targetCanvas.calls.length, 0);
+  }
+
+  // Valid canvas source still renders normally
+  const validCanvas = createMockCanvas();
+  const validResult = renderCroppedLabelToCanvas(
+    validCanvas,
+    { source: { width: 2448, height: 3168 }, sx: 100, sy: 100, sw: 1000, sh: 1500 },
+    { fitMode: FIT_MODES.FIT }
+  );
+  assert.ok(validResult);
+  assert.equal(validCanvas.width, 1200);
+  assert.equal(validCanvas.height, 1800);
+  assert.equal(validCanvas.calls.filter((c) => c.op === 'drawImage').length, 1);
+});
