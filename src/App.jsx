@@ -50,7 +50,10 @@ import {
 } from './utils/intakeQueue';
 import {
   DETECTION_SIZE,
+  PDF_RENDER_SCALE,
+  MAX_PDF_CANVAS_EDGE as MAX_CANVAS_EDGE,
   MODAL_STAGE_MAX_HEIGHT,
+  computeBoundedPdfScale,
   computeDetectionScale,
   computeModalPreviewScale,
   getModalPageCacheEntry,
@@ -61,6 +64,7 @@ import {
   canvasToBlob,
   canvasToObjectUrl
 } from './utils/pdfPipeline';
+import { injectPngDpiChunk } from './utils/pngDpi';
 import {
   MAX_FULL_PAGE_CANVAS_CACHE,
   buildCropGeometryFingerprint,
@@ -173,10 +177,6 @@ const PrinterGuideDrawer = lazy(() =>
 
 const DEFAULT_DOCUMENT_TITLE = 'Crop This Label — 4×6 Thermal & Sheet Label Cropper';
 
-const PDF_RENDER_SCALE = 4.0;
-const MAX_CANVAS_EDGE = 4096;
-const MAX_CANVAS_PIXELS = 16 * 1024 * 1024; // 16 MP
-
 const THERMAL_PRESET_OPTIONS = [
   { id: THERMAL_PRESETS.ORIGINAL, label: 'Original' },
   { id: THERMAL_PRESETS.CRISP, label: 'Crisp Barcode' },
@@ -204,13 +204,6 @@ function createResourceBucket() {
     sourceType: null,
     croppedCache: new Map()
   };
-}
-
-function computeBoundedPdfScale(baseWidth, baseHeight, desiredScale = PDF_RENDER_SCALE) {
-  if (!baseWidth || !baseHeight) return 1.0;
-  const maxEdgeScale = Math.min(MAX_CANVAS_EDGE / baseWidth, MAX_CANVAS_EDGE / baseHeight);
-  const maxPixelScale = Math.sqrt(MAX_CANVAS_PIXELS / (baseWidth * baseHeight));
-  return Math.max(0.1, Math.min(desiredScale, maxEdgeScale, maxPixelScale));
 }
 
 function createAbortError() {
@@ -1138,11 +1131,11 @@ function App() {
             const viewport = page.getViewport({ scale: renderScale });
             const fullWidth = Math.max(
               1,
-              Math.min(MAX_CANVAS_EDGE, Math.floor(viewport.width))
+              Math.min(MAX_CANVAS_EDGE, Math.round(viewport.width))
             );
             const fullHeight = Math.max(
               1,
-              Math.min(MAX_CANVAS_EDGE, Math.floor(viewport.height))
+              Math.min(MAX_CANVAS_EDGE, Math.round(viewport.height))
             );
 
             fullCanvas = document.createElement('canvas');
@@ -1513,7 +1506,9 @@ function App() {
                 ) {
                   return;
                 }
-                const blob = new Blob([pngBytes], { type: 'image/png' });
+                const blob = new Blob([injectPngDpiChunk(pngBytes)], {
+                  type: 'image/png'
+                });
                 const url = URL.createObjectURL(blob);
                 setCachedCropUrl(
                   queueItemId,

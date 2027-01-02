@@ -528,3 +528,58 @@ test('index.html documents both thermal presets and desktop multi-up Letter/A4 s
   assert.match(html, /Letter/i);
   assert.match(html, /A4/);
 });
+
+test('drawLabelInSheetSlot sets deterministic canvas smoothing before drawImage', () => {
+  const letter2up = getPresetById('letter-2up');
+  const [slot0] = computeSheetSlotRects(letter2up);
+
+  const runWithCrop = (sw, sh, thermalPreset = THERMAL_PRESETS.ORIGINAL) => {
+    const drawStates = [];
+    const ctx = {
+      fillStyle: '',
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: 'low',
+      fillRect() {},
+      save() {},
+      restore() {},
+      beginPath() {},
+      rect() {},
+      clip() {},
+      translate() {},
+      rotate() {},
+      drawImage() {
+        drawStates.push({
+          enabled: this.imageSmoothingEnabled,
+          quality: this.imageSmoothingQuality
+        });
+      }
+    };
+    const canvas = {
+      width: 0,
+      height: 0,
+      getContext: () => ctx
+    };
+    renderPresetToCanvas(
+      canvas,
+      letter2up,
+      [{ slotIndex: 0, cropSpec: { source: {}, sx: 0, sy: 0, sw, sh }, rotationDeg: 0 }],
+      { thermalPreset, showCutGuides: false }
+    );
+    return drawStates;
+  };
+
+  // Landscape crop matching slot safe rect exactly (scale === 1.0) disables smoothing
+  assert.deepEqual(runWithCrop(slot0.safeW, slot0.safeH, THERMAL_PRESETS.ORIGINAL), [
+    { enabled: false, quality: 'low' }
+  ]);
+
+  // Fractional scale enables high-quality smoothing in Original mode
+  assert.deepEqual(runWithCrop(1200, 1800, THERMAL_PRESETS.ORIGINAL), [
+    { enabled: true, quality: 'high' }
+  ]);
+
+  // Threshold mode disables smoothing even at fractional scale
+  assert.deepEqual(runWithCrop(1200, 1800, THERMAL_PRESETS.THRESHOLD), [
+    { enabled: false, quality: 'low' }
+  ]);
+});

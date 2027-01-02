@@ -14,6 +14,7 @@ import {
   MIN_QUIET_ZONE_MM,
   marginMmToPixels,
   applyThermalEnhancement,
+  configureCanvasSmoothing,
   normalizeRotationDeg,
   resolveAutoOrientation,
   computeLabelDrawLayout,
@@ -677,4 +678,99 @@ test('applyThermalEnhancement LUT matches reference formula accurately and suppo
   const oddLen = new Uint8ClampedArray([40, 45, 50, 128, 225, 220, 215, 128, 77, 88]);
   applyThermalEnhancement({ data: oddLen }, THERMAL_PRESETS.THRESHOLD);
   assert.deepEqual(Array.from(oddLen), [0, 0, 0, 255, 255, 255, 255, 255, 77, 88]);
+});
+
+test('configureCanvasSmoothing disables smoothing for threshold or near-integer scales >= 1 and uses high quality otherwise', () => {
+  const ctx = {};
+
+  // Near-integer scales >= 1 disable smoothing
+  for (const scale of [0.98, 0.99, 1.0, 1.01, 1.02, 2.0, 2.015, 3.0]) {
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'low';
+    const enabled = configureCanvasSmoothing(ctx, {
+      scale,
+      thermalPreset: THERMAL_PRESETS.ORIGINAL
+    });
+    assert.equal(enabled, false, `expected smoothing disabled at scale=${scale}`);
+    assert.equal(ctx.imageSmoothingEnabled, false);
+  }
+
+  // Fractional or sub-1 scales enable high-quality smoothing in non-threshold modes
+  for (const scale of [0.5, 0.75, 0.95, 1.0417, 1.25, 1.5, 2.5]) {
+    ctx.imageSmoothingEnabled = false;
+    ctx.imageSmoothingQuality = 'low';
+    const enabled = configureCanvasSmoothing(ctx, {
+      scale,
+      thermalPreset: THERMAL_PRESETS.ORIGINAL
+    });
+    assert.equal(enabled, true, `expected smoothing enabled at scale=${scale}`);
+    assert.equal(ctx.imageSmoothingEnabled, true);
+    assert.equal(ctx.imageSmoothingQuality, 'high');
+  }
+
+  // Threshold preset always disables smoothing regardless of scale
+  for (const scale of [0.5, 1.0417, 1.5]) {
+    ctx.imageSmoothingEnabled = true;
+    const enabled = configureCanvasSmoothing(ctx, {
+      scale,
+      thermalPreset: THERMAL_PRESETS.THRESHOLD
+    });
+    assert.equal(enabled, false);
+    assert.equal(ctx.imageSmoothingEnabled, false);
+  }
+});
+
+test('renderCroppedLabelToCanvas configures canvas smoothing before drawImage for integer, fractional, and threshold modes', () => {
+  const createSmoothingTrackingCanvas = () => {
+    const drawSmoothingStates = [];
+    const ctx = {
+      fillStyle: '',
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: 'low',
+      fillRect() {},
+      save() {},
+      restore() {},
+      translate() {},
+      rotate() {},
+      drawImage() {
+        drawSmoothingStates.push({
+          enabled: this.imageSmoothingEnabled,
+          quality: this.imageSmoothingQuality
+        });
+      }
+    };
+    return {
+      width: 0,
+      height: 0,
+      drawSmoothingStates,
+      getContext: () => ctx
+    };
+  };
+
+  // 1:1 printable size (1152x1752 on 1200x1800 with 24px quiet zone -> scale === 1.0) disables smoothing
+  const intCanvas = createSmoothingTrackingCanvas();
+  renderCroppedLabelToCanvas(
+    intCanvas,
+    { source: {}, sx: 0, sy: 0, sw: 1152, sh: 1752 },
+    { thermalPreset: THERMAL_PRESETS.ORIGINAL }
+  );
+  assert.deepEqual(intCanvas.drawSmoothingStates, [{ enabled: false, quality: 'low' }]);
+
+  // Fractional downscale (2000x3000 -> scale ~0.576) enables high-quality smoothing
+  const fracCanvas = createSmoothingTrackingCanvas();
+  renderCroppedLabelToCanvas(
+    fracCanvas,
+    { source: {}, sx: 0, sy: 0, sw: 2000, sh: 3000 },
+    { thermalPreset: THERMAL_PRESETS.ORIGINAL }
+  );
+  assert.deepEqual(fracCanvas.drawSmoothingStates, [{ enabled: true, quality: 'high' }]);
+
+  // Threshold mode disables smoothing even on fractional downscale
+  const thresholdCanvas = createSmoothingTrackingCanvas();
+  renderCroppedLabelToCanvas(
+    thresholdCanvas,
+    { source: {}, sx: 0, sy: 0, sw: 2000, sh: 3000 },
+    { thermalPreset: THERMAL_PRESETS.THRESHOLD }
+  );
+  assert.deepEqual(thresholdCanvas.drawSmoothingStates, [{ enabled: false, quality: 'low' }]);
 });

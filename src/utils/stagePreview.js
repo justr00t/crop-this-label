@@ -1,4 +1,5 @@
-import { THERMAL_PRESETS, normalizeRotationDeg } from './labelRenderer.js';
+import { LABEL_DPI, THERMAL_PRESETS, normalizeRotationDeg } from './labelRenderer.js';
+import { injectPngDpiBlob } from './pngDpi.js';
 
 const DEFAULT_FALLBACK_PREVIEW_WIDTH = 340;
 
@@ -132,14 +133,16 @@ export function paintCanvasToPreview(
   return { width, height };
 }
 
-function defaultEncodeCanvasToBlob(canvas) {
-  return new Promise((resolve) => {
+async function defaultEncodeCanvasToBlob(canvas) {
+  const blob = await new Promise((resolve) => {
     if (!canvas || typeof canvas.toBlob !== 'function') {
       resolve(null);
       return;
     }
-    canvas.toBlob((blob) => resolve(blob || null), 'image/png');
+    canvas.toBlob((result) => resolve(result || null), 'image/png');
   });
+  if (!blob) return null;
+  return injectPngDpiBlob(blob, LABEL_DPI);
 }
 
 /**

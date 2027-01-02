@@ -430,17 +430,18 @@ test('create4x6PdfFromSources embeds a cached PNG Blob directly without touching
   assert.deepEqual(page.getCropBox(), { x: 0, y: 0, width: 288, height: 432 });
 });
 
-test('canvasToBlob returns the encoded Blob directly and canvasToObjectUrl wraps it', async () => {
-  const expectedBlob = new Blob([SAMPLE_PNG_BYTES], { type: 'image/png' });
+test('canvasToBlob embeds 300 DPI pHYs metadata for PNG blobs and canvasToObjectUrl wraps the result', async () => {
+  const rawPngBlob = new Blob([SAMPLE_PNG_BYTES], { type: 'image/png' });
   const mockCanvas = {
     toBlob(cb, mimeType) {
       assert.equal(mimeType, 'image/png');
-      cb(expectedBlob);
+      cb(rawPngBlob);
     }
   };
 
   const blob = await canvasToBlob(mockCanvas, 'image/png');
-  assert.equal(blob, expectedBlob);
+  assert.equal(blob.type, 'image/png');
+  assert.equal(blob.size, SAMPLE_PNG_BYTES.length + 21);
 
   const originalCreate = URL.createObjectURL;
   let capturedBlob = null;
@@ -451,10 +452,23 @@ test('canvasToBlob returns the encoded Blob directly and canvasToObjectUrl wraps
   try {
     const url = await canvasToObjectUrl(mockCanvas, 'image/png');
     assert.equal(url, 'blob:test-object-url');
-    assert.equal(capturedBlob, expectedBlob);
+    assert.equal(capturedBlob?.type, 'image/png');
+    assert.equal(capturedBlob?.size, SAMPLE_PNG_BYTES.length + 21);
   } finally {
     URL.createObjectURL = originalCreate;
   }
+
+  // Non-PNG blobs (e.g. JPEG previews) are returned directly without modification
+  const rawJpegBlob = new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xd9])], {
+    type: 'image/jpeg'
+  });
+  const jpegCanvas = {
+    toBlob(cb, mimeType) {
+      assert.equal(mimeType, 'image/jpeg');
+      cb(rawJpegBlob);
+    }
+  };
+  assert.equal(await canvasToBlob(jpegCanvas, 'image/jpeg', 0.85), rawJpegBlob);
 });
 
 test('App.jsx enforces geometry fingerprinting, manual-crop invalidation, lazy hydration, and lazy single-encode PDF export', () => {
