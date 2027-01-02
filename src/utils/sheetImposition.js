@@ -239,8 +239,7 @@ export function drawLabelInSheetSlot(
   const { source, sx, sy, sw, sh } = cropSpec;
   const placement = computeSlotLabelPlacement(
     { sw, sh, rotationDeg },
-    insetSlot,
-    { slotOrientation: preset.slotOrientation }
+    insetSlot
   );
 
   ctx.save();
