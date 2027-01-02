@@ -5,9 +5,12 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+  DETECTION_TARGET_SIZE,
   DEFAULT_CONTAINMENT_THRESHOLD,
   DEFAULT_MAX_DETECTIONS,
+  DEFAULT_MIN_PADDING_PX,
   DEFAULT_NUM_ANCHORS,
+  DEFAULT_PADDING_RATIO,
   computeBoxArea,
   computeBoxContainment,
   computeBoxIoU,
@@ -15,7 +18,11 @@ import {
   getTopDetections,
   padAndClampBoundingBox
 } from '../src/utils/detectionPostProcess.js';
-import { mapBoundingBoxToFullRes } from '../src/utils/pdfPipeline.js';
+import {
+  DETECTION_SIZE,
+  computeLetterboxTransform,
+  mapBoundingBoxToFullRes
+} from '../src/utils/pdfPipeline.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -294,14 +301,205 @@ test('boundary clamping keeps boxes within page bounds and rejects off-page dete
   );
 });
 
-test('labelWorker.js delegates post-processing to src/utils/detectionPostProcess.js', () => {
+test('labelWorker.js delegates preprocessing and post-processing to src/utils/detectionPostProcess.js', () => {
   const workerSource = fs.readFileSync(
     path.join(repoRoot, 'src/workers/labelWorker.js'),
     'utf8'
   );
   assert.match(
     workerSource,
-    /import\s*\{\s*getTopDetections\s*\}\s*from\s*'\.\.\/utils\/detectionPostProcess\.js';/
+    /import\s*\{[^}]*\bDETECTION_TARGET_SIZE\b[^}]*\bpreprocessRgbaToNchw\b[^}]*\bgetTopDetections\b[^}]*\}\s*from\s*'\.\.\/utils\/detectionPostProcess\.js';/
   );
   assert.doesNotMatch(workerSource, /function\s+getTopDetections\s*\(/);
+  assert.doesNotMatch(workerSource, /function\s+preprocess\s*\(/);
+  assert.match(workerSource, /letterbox,/);
+  assert.match(workerSource, /\{\s*letterbox:\s*job\.letterbox \|\| null\s*\}/);
+  assert.match(workerSource, /createSessionWithSimdFallback/);
+});
+
+test('computeLetterboxTransform computes exact uniform scale and centered padding across carrier aspect ratios', () => {
+  // US Letter detection canvas (494x640) -> portrait bars on left/right
+  const letter = computeLetterboxTransform(494, 640, DETECTION_SIZE);
+  assert.equal(letter.scale, 1);
+  assert.equal(letter.drawWidth, 494);
+  assert.equal(letter.drawHeight, 640);
+  assert.equal(letter.padX, 73);
+  assert.equal(letter.padY, 0);
+
+  // Tall mobile screenshot (1170x2532)
+  const mobile = computeLetterboxTransform(1170, 2532, DETECTION_SIZE);
+  assert.ok(Math.abs(mobile.scale - 640 / 2532) < 1e-12);
+  assert.ok(Math.abs(mobile.drawHeight - 640) < 1e-9);
+  assert.ok(mobile.padX > 170 && mobile.padX < 173);
+  assert.equal(mobile.padY, 0);
+
+  // Wide desktop screenshot (2560x1080) -> landscape bars on top/bottom
+  const desktop = computeLetterboxTransform(2560, 1080, DETECTION_SIZE);
+  assert.ok(Math.abs(desktop.scale - 640 / 2560) < 1e-12);
+  assert.ok(Math.abs(desktop.drawWidth - 640) < 1e-9);
+  assert.equal(desktop.padX, 0);
+  assert.equal(desktop.padY, 185);
+
+  // Wide carrier receipt (1100x425)
+  const receipt = computeLetterboxTransform(1100, 425, DETECTION_SIZE);
+  assert.ok(Math.abs(receipt.scale - 640 / 1100) < 1e-12);
+  assert.equal(receipt.padX, 0);
+  assert.ok(receipt.padY > 196 && receipt.padY < 197);
+
+  // Invalid dimensions fall back safely
+  const fallback = computeLetterboxTransform(0, 0, DETECTION_SIZE);
+  assert.equal(fallback.scale, 1);
+  assert.equal(fallback.padX, 0);
+  assert.equal(fallback.padY, 0);
+});
+
+test('getTopDetections un-letterboxes portrait and landscape predictions with adaptive quiet-zone padding', () => {
+  const scenarios = [
+    { name: 'Mobile 1170x2532', width: 1170, height: 2532, gt: [185, 420, 800, 1200] },
+    { name: 'Desktop 2560x1080', width: 2560, height: 1080, gt: [1130, 165, 560, 840] },
+    { name: 'Receipt 1100x425', width: 1100, height: 425, gt: [40, 22, 570, 380] }
+  ];
+
+  for (const s of scenarios) {
+    const lb = computeLetterboxTransform(s.width, s.height, DETECTION_TARGET_SIZE);
+    const [gx, gy, gw, gh] = s.gt;
+    const modelXc = lb.padX + (gx + gw / 2) * lb.scale;
+    const modelYc = lb.padY + (gy + gh / 2) * lb.scale;
+    const modelW = gw * lb.scale;
+    const modelH = gh * lb.scale;
+
+    const output = buildSyntheticYoloOutput([
+      { xc: modelXc, yc: modelYc, w: modelW, h: modelH, conf: 0.94 }
+    ]);
+
+    const results = getTopDetections(
+      output,
+      s.width / DETECTION_TARGET_SIZE,
+      s.height / DETECTION_TARGET_SIZE,
+      s.width,
+      s.height,
+      {
+        letterbox: {
+          scale: lb.scale,
+          padX: lb.padX,
+          padY: lb.padY,
+          targetSize: lb.targetSize
+        }
+      }
+    );
+
+    assert.equal(results.length, 1, `${s.name}: expected 1 candidate`);
+    const [bx, by, bw, bh] = results[0].boundingBox;
+    const px = Math.max(DEFAULT_MIN_PADDING_PX, gw * DEFAULT_PADDING_RATIO);
+    const py = Math.max(DEFAULT_MIN_PADDING_PX, gh * DEFAULT_PADDING_RATIO);
+    const expectedX1 = Math.floor(Math.max(0, gx - px));
+    const expectedY1 = Math.floor(Math.max(0, gy - py));
+    const expectedX2 = Math.ceil(Math.min(s.width, gx + gw + px));
+    const expectedY2 = Math.ceil(Math.min(s.height, gy + gh + py));
+
+    assert.ok(
+      Math.abs(bx - expectedX1) <= 1,
+      `${s.name}: x1 mismatch (got ${bx}, expected ${expectedX1})`
+    );
+    assert.ok(
+      Math.abs(by - expectedY1) <= 1,
+      `${s.name}: y1 mismatch (got ${by}, expected ${expectedY1})`
+    );
+    assert.ok(
+      Math.abs(bw - (expectedX2 - expectedX1)) <= 1,
+      `${s.name}: width mismatch (got ${bw}, expected ${expectedX2 - expectedX1})`
+    );
+    assert.ok(
+      Math.abs(bh - (expectedY2 - expectedY1)) <= 1,
+      `${s.name}: height mismatch (got ${bh}, expected ${expectedY2 - expectedY1})`
+    );
+    // Outward rounding + adaptive padding strictly encloses ground-truth box
+    assert.ok(bx <= gx && by <= gy && bx + bw >= gx + gw && by + bh >= gy + gh);
+    assert.equal(results[0].pageWidth, s.width);
+    assert.equal(results[0].pageHeight, s.height);
+  }
+});
+
+test('getTopDetections clamps out-of-bounds boxes overhanging gray letterbox bars without shifting opposite edge', () => {
+  // Tall mobile screenshot (1170x2532): padX ~= 172.13, scale = 640/2532
+  const width = 1170;
+  const height = 2532;
+  const lb = computeLetterboxTransform(width, height, DETECTION_TARGET_SIZE);
+
+  // Box 1: overhangs left gray bar by 20 model px, extends to source x=600
+  const modelX1 = lb.padX - 20;
+  const modelX2 = lb.padX + 600 * lb.scale;
+  const modelY1 = lb.padY + 100 * lb.scale;
+  const modelY2 = lb.padY + 900 * lb.scale;
+
+  // Box 2: completely inside the left gray bar (must be filtered out)
+  const output = buildSyntheticYoloOutput([
+    {
+      xc: (modelX1 + modelX2) / 2,
+      yc: (modelY1 + modelY2) / 2,
+      w: modelX2 - modelX1,
+      h: modelY2 - modelY1,
+      conf: 0.91
+    },
+    {
+      xc: 40,
+      yc: 320,
+      w: 50,
+      h: 100,
+      conf: 0.85
+    }
+  ]);
+
+  const results = getTopDetections(
+    output,
+    width / DETECTION_TARGET_SIZE,
+    height / DETECTION_TARGET_SIZE,
+    width,
+    height,
+    {
+      letterbox: {
+        scale: lb.scale,
+        padX: lb.padX,
+        padY: lb.padY,
+        targetSize: lb.targetSize
+      }
+    }
+  );
+
+  assert.equal(results.length, 1, 'box completely inside gray bar must be discarded');
+  const [bx, by, bw, bh] = results[0].boundingBox;
+  assert.equal(bx, 0, 'left edge must clamp cleanly to 0');
+  assert.ok(bx + bw <= width, 'right edge must stay within image width');
+  assert.ok(by >= 0 && by + bh <= height, 'vertical bounds must stay within image height');
+  // Right edge must remain near 600 + 1.5% quiet zone (not shifted right by the clipped left overhang)
+  assert.ok(
+    bw >= 600 && bw <= 616,
+    `expected clamped width near 600..616, got ${bw}`
+  );
+});
+
+test('getTopDetections preserves backward-compatible xRatio/yRatio decoding when letterbox is omitted', () => {
+  const width = 850;
+  const height = 1100;
+  const xRatio = width / DETECTION_TARGET_SIZE;
+  const yRatio = height / DETECTION_TARGET_SIZE;
+
+  const output = buildSyntheticYoloOutput([
+    { xc: 320, yc: 320, w: 320, h: 320, conf: 0.9 }
+  ]);
+
+  const results = getTopDetections(output, xRatio, yRatio, width, height);
+  assert.equal(results.length, 1);
+  const [bx, by, bw, bh] = results[0].boundingBox;
+  // Raw stretched box: x1 = 212.5, y1 = 275, w = 425, h = 550
+  const px = 425 * DEFAULT_PADDING_RATIO;
+  const py = 550 * DEFAULT_PADDING_RATIO;
+  const expectedX1 = Math.floor(212.5 - px);
+  const expectedY1 = Math.floor(275 - py);
+  const expectedX2 = Math.ceil(212.5 + 425 + px);
+  const expectedY2 = Math.ceil(275 + 550 + py);
+  assert.equal(bx, expectedX1);
+  assert.equal(by, expectedY1);
+  assert.equal(bw, expectedX2 - expectedX1);
+  assert.equal(bh, expectedY2 - expectedY1);
 });

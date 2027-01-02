@@ -1,6 +1,9 @@
 import * as ort from 'onnxruntime-web/wasm';
-import { getTopDetections } from '../utils/detectionPostProcess.js';
-import { TARGET_SIZE, preprocess } from './detectionPreprocess.js';
+import {
+  DETECTION_TARGET_SIZE,
+  preprocessRgbaToNchw,
+  getTopDetections
+} from '../utils/detectionPostProcess.js';
 import { createInferenceQueue } from './inferenceQueue.js';
 import {
   configureOrtWasmEnv,
@@ -21,6 +24,7 @@ const RAW_WASM_PATHS =
 const WASM_PATHS = resolveWasmPaths(RAW_WASM_PATHS, self.location.origin);
 configureOrtWasmEnv(ort.env.wasm, { wasmPaths: WASM_PATHS });
 
+const TARGET_SIZE = DETECTION_TARGET_SIZE;
 let session = null;
 let sessionPromise = null;
 
@@ -112,7 +116,12 @@ const inferenceQueue = createInferenceQueue({
 
       if (!session) throw new Error('AI session not initialized.');
 
-      const [tensorData] = preprocess(job.imageData, job.width, job.height);
+      const [tensorData] = preprocessRgbaToNchw(
+        job.imageData,
+        job.width,
+        job.height,
+        TARGET_SIZE
+      );
       job.imageData = null;
       tensor = new ort.Tensor('float32', tensorData, [
         1,
@@ -141,7 +150,8 @@ const inferenceQueue = createInferenceQueue({
         boxXRatio,
         boxYRatio,
         outWidth,
-        outHeight
+        outHeight,
+        { letterbox: job.letterbox || null }
       );
 
       self.postMessage({
@@ -178,6 +188,7 @@ self.onmessage = function (e) {
     height,
     sourceWidth,
     sourceHeight,
+    letterbox,
     modelUrl,
     modelBuffer,
     pageIndex,
@@ -217,6 +228,7 @@ self.onmessage = function (e) {
     height,
     sourceWidth,
     sourceHeight,
+    letterbox: letterbox || null,
     modelBuffer,
     pageIndex
   });

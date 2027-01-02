@@ -7,12 +7,10 @@ import { PDFDocument } from 'pdf-lib';
 
 import {
   DEFAULT_MAX_DETECTIONS as MAX_DETECTIONS,
+  DETECTION_TARGET_SIZE as TARGET_SIZE,
+  preprocessRgbaToNchw as preprocess,
   getTopDetections
 } from '../src/utils/detectionPostProcess.js';
-import {
-  TARGET_SIZE,
-  preprocess
-} from '../src/workers/detectionPreprocess.js';
 import {
   FIT_MODES,
   MARGIN_OPTIONS_MM,
@@ -599,14 +597,16 @@ test('create4x6PdfFromSources exports valid 288 x 432 pt MediaBox and CropBox pa
   }
 });
 
-test('labelWorker.js imports extracted preprocess/post-process modules and preserves worker contracts', () => {
+test('labelWorker.js imports extracted preprocess/post-process module and preserves worker contracts', () => {
   const workerSource = fs.readFileSync(
     path.join(repoRoot, 'src/workers/labelWorker.js'),
     'utf8'
   );
 
   assert.match(workerSource, /from '\.\.\/utils\/detectionPostProcess\.js'/);
-  assert.match(workerSource, /from '\.\/detectionPreprocess\.js'/);
+  assert.match(workerSource, /\bpreprocessRgbaToNchw\b/);
+  assert.match(workerSource, /\bgetTopDetections\b/);
+  assert.match(workerSource, /\bletterbox\b/);
   assert.match(workerSource, /createSessionWithSimdFallback/);
   assert.match(workerSource, /type === 'init'/);
   assert.match(workerSource, /type === 'cancel'/);
