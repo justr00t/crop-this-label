@@ -106,11 +106,11 @@ test('extractDetectionImageData extracts exactly 640x640 RGBA (1,638,400 bytes) 
 test('App.jsx uses transferable postMessage for init and infer without per-page toDataURL or modelBuffer cloning', () => {
   const appSource = fs.readFileSync(path.join(repoRoot, 'src/App.jsx'), 'utf8');
 
-  // Verify init transfers modelBuffer in the transfer list (allowing disableSimd flag)
+  // Verify init posts modelUrl directly to the worker for parallel fetching
   assert.match(
     appSource,
-    /worker\.postMessage\(\s*\{\s*type:\s*'init',\s*modelBuffer:\s*(?:initialModelBuffer|buffer)[^}]*\},\s*\[\s*(?:initialModelBuffer|buffer)\s*\]\s*\)/,
-    'Worker init must transfer modelBuffer via transfer list'
+    /worker\.postMessage\(\s*\{\s*type:\s*'init',\s*modelUrl[^}]*\}\s*\)/,
+    'Worker init must post modelUrl directly to the worker'
   );
 
   // Verify infer transfers imageData.data.buffer and does not include modelBuffer
