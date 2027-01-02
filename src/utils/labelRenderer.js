@@ -15,6 +15,48 @@ export const THERMAL_PRESETS = {
 
 export const MARGIN_OPTIONS_MM = [0, 2, 4];
 
+const IS_LITTLE_ENDIAN = (() => {
+  const buffer = new ArrayBuffer(4);
+  new Uint32Array(buffer)[0] = 0x0a0b0c0d;
+  return new Uint8Array(buffer)[0] === 0x0d;
+})();
+
+const THRESHOLD_CUTOFF = 172;
+const CRISP_BLACK_POINT = 85;
+const CRISP_WHITE_POINT = 210;
+const CRISP_SPAN = CRISP_WHITE_POINT - CRISP_BLACK_POINT;
+
+const THRESHOLD_LUT_U8 = new Uint8Array(256);
+const THRESHOLD_LUT_U32 = new Uint32Array(256);
+const CRISP_LUT_U8 = new Uint8Array(256);
+const CRISP_LUT_U32 = new Uint32Array(256);
+
+function packGrayscaleRgba32(v) {
+  return IS_LITTLE_ENDIAN
+    ? (0xff000000 | (v << 16) | (v << 8) | v) >>> 0
+    : ((v << 24) | (v << 16) | (v << 8) | 0xff) >>> 0;
+}
+
+for (let lum = 0; lum < 256; lum += 1) {
+  const thresholdOut = lum < THRESHOLD_CUTOFF ? 0 : 255;
+  THRESHOLD_LUT_U8[lum] = thresholdOut;
+  THRESHOLD_LUT_U32[lum] = packGrayscaleRgba32(thresholdOut);
+
+  let crispOut;
+  if (lum <= CRISP_BLACK_POINT) {
+    crispOut = 0;
+  } else if (lum >= CRISP_WHITE_POINT) {
+    crispOut = 255;
+  } else {
+    const t = (lum - CRISP_BLACK_POINT) / CRISP_SPAN;
+    // Mild S-curve for sharp barcode edges while keeping anti-aliasing smooth
+    const curved = t < 0.5 ? 2 * t * t : 1 - 2 * (1 - t) * (1 - t);
+    crispOut = Math.round(curved * 255);
+  }
+  CRISP_LUT_U8[lum] = crispOut;
+  CRISP_LUT_U32[lum] = packGrayscaleRgba32(crispOut);
+}
+
 /**
  * Converts a quiet-zone margin in millimeters to pixels at the given DPI (300 DPI for 4x6 @ 1200x1800).
  */
@@ -30,6 +72,77 @@ export function marginMmToPixels(marginMm = 0, dpi = LABEL_DPI) {
 export function normalizeRotationDeg(deg = 0) {
   const numeric = Number.isFinite(deg) ? deg : 0;
   return ((numeric % 360) + 360) % 360;
+}
+
+function applyThermalLut32Rounded(pixels32, lut32) {
+  const pixelCount = pixels32.length;
+  const pairEnd = pixelCount & ~1;
+  let p = 0;
+  for (; p < pairEnd; p += 2) {
+    const px0 = pixels32[p];
+    const px1 = pixels32[p + 1];
+    pixels32[p] =
+      lut32[
+        (77 * (px0 & 0xff) +
+          150 * ((px0 >>> 8) & 0xff) +
+          29 * ((px0 >>> 16) & 0xff) +
+          128) >>
+          8
+      ];
+    pixels32[p + 1] =
+      lut32[
+        (77 * (px1 & 0xff) +
+          150 * ((px1 >>> 8) & 0xff) +
+          29 * ((px1 >>> 16) & 0xff) +
+          128) >>
+          8
+      ];
+  }
+  if (p < pixelCount) {
+    const px = pixels32[p];
+    pixels32[p] =
+      lut32[
+        (77 * (px & 0xff) +
+          150 * ((px >>> 8) & 0xff) +
+          29 * ((px >>> 16) & 0xff) +
+          128) >>
+          8
+      ];
+  }
+}
+
+function applyThermalLut32Floored(pixels32, lut32) {
+  const pixelCount = pixels32.length;
+  const pairEnd = pixelCount & ~1;
+  let p = 0;
+  for (; p < pairEnd; p += 2) {
+    const px0 = pixels32[p];
+    const px1 = pixels32[p + 1];
+    pixels32[p] =
+      lut32[
+        (77 * (px0 & 0xff) +
+          150 * ((px0 >>> 8) & 0xff) +
+          29 * ((px0 >>> 16) & 0xff)) >>
+          8
+      ];
+    pixels32[p + 1] =
+      lut32[
+        (77 * (px1 & 0xff) +
+          150 * ((px1 >>> 8) & 0xff) +
+          29 * ((px1 >>> 16) & 0xff)) >>
+          8
+      ];
+  }
+  if (p < pixelCount) {
+    const px = pixels32[p];
+    pixels32[p] =
+      lut32[
+        (77 * (px & 0xff) +
+          150 * ((px >>> 8) & 0xff) +
+          29 * ((px >>> 16) & 0xff)) >>
+          8
+      ];
+  }
 }
 
 /**
@@ -50,49 +163,65 @@ export function applyThermalEnhancement(
     return imageData;
   }
 
-  const data = imageData.data;
-  const len = data.length;
-
+  let lut32;
+  let lut8;
+  let lumBias;
   if (thermalPreset === THERMAL_PRESETS.THRESHOLD) {
-    const cutoff = 172;
-    for (let i = 0; i < len; i += 4) {
-      const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-      const out = lum < cutoff ? 0 : 255;
-      data[i] = out;
-      data[i + 1] = out;
-      data[i + 2] = out;
-      data[i + 3] = 255;
-    }
+    lut32 = THRESHOLD_LUT_U32;
+    lut8 = THRESHOLD_LUT_U8;
+    lumBias = 0;
+  } else if (thermalPreset === THERMAL_PRESETS.CRISP) {
+    lut32 = CRISP_LUT_U32;
+    lut8 = CRISP_LUT_U8;
+    lumBias = 128;
+  } else {
     return imageData;
   }
 
-  if (thermalPreset === THERMAL_PRESETS.CRISP) {
-    // High-contrast barcode curve: crush darks <= 85 toward pure black,
-    // clean near-white backgrounds >= 210 to pure white, steepen midtones.
-    const blackPoint = 85;
-    const whitePoint = 210;
-    const span = whitePoint - blackPoint;
-    for (let i = 0; i < len; i += 4) {
-      const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-      let out;
-      if (lum <= blackPoint) {
-        out = 0;
-      } else if (lum >= whitePoint) {
-        out = 255;
+  const data = imageData.data;
+
+  if (
+    data.buffer &&
+    (data.byteOffset & 3) === 0 &&
+    (data.byteLength & 3) === 0
+  ) {
+    const pixels32 = new Uint32Array(
+      data.buffer,
+      data.byteOffset,
+      data.byteLength >>> 2
+    );
+    if (IS_LITTLE_ENDIAN) {
+      if (lumBias !== 0) {
+        applyThermalLut32Rounded(pixels32, lut32);
       } else {
-        const t = (lum - blackPoint) / span;
-        // Mild S-curve for sharp barcode edges while keeping anti-aliasing smooth
-        const curved = t < 0.5 ? 2 * t * t : 1 - 2 * (1 - t) * (1 - t);
-        out = Math.round(curved * 255);
+        applyThermalLut32Floored(pixels32, lut32);
       }
-      data[i] = out;
-      data[i + 1] = out;
-      data[i + 2] = out;
-      data[i + 3] = 255;
+    } else {
+      const pixelCount = pixels32.length;
+      for (let p = 0; p < pixelCount; p += 1) {
+        const px = pixels32[p];
+        const lum =
+          (77 * ((px >>> 24) & 0xff) +
+            150 * ((px >>> 16) & 0xff) +
+            29 * ((px >>> 8) & 0xff) +
+            lumBias) >>
+          8;
+        pixels32[p] = lut32[lum];
+      }
     }
     return imageData;
   }
 
+  const len = data.length;
+  for (let i = 0; i + 3 < len; i += 4) {
+    const lum =
+      (77 * data[i] + 150 * data[i + 1] + 29 * data[i + 2] + lumBias) >> 8;
+    const out = lut8[lum];
+    data[i] = out;
+    data[i + 1] = out;
+    data[i + 2] = out;
+    data[i + 3] = 255;
+  }
   return imageData;
 }
 
@@ -164,6 +293,46 @@ export function computeLabelDrawLayout({
 }
 
 /**
+ * Computes the clamped integer bounding box of the rotated drawn label content on the canvas.
+ * Floors the origin and ceils the opposite edge so anti-aliased edge pixels are never clipped.
+ */
+function computeDrawnContentRect(layout) {
+  const { drawW, drawH, totalRotation, canvasWidth, canvasHeight } = layout;
+  let bboxW;
+  let bboxH;
+  if (totalRotation % 180 === 0) {
+    bboxW = drawW;
+    bboxH = drawH;
+  } else if (totalRotation % 90 === 0) {
+    bboxW = drawH;
+    bboxH = drawW;
+  } else {
+    const rad = (totalRotation * Math.PI) / 180;
+    const absCos = Math.abs(Math.cos(rad));
+    const absSin = Math.abs(Math.sin(rad));
+    bboxW = drawW * absCos + drawH * absSin;
+    bboxH = drawW * absSin + drawH * absCos;
+  }
+
+  const cx = canvasWidth / 2;
+  const cy = canvasHeight / 2;
+  const halfW = bboxW / 2;
+  const halfH = bboxH / 2;
+
+  const x0 = Math.max(0, Math.min(canvasWidth, Math.floor(cx - halfW)));
+  const y0 = Math.max(0, Math.min(canvasHeight, Math.floor(cy - halfH)));
+  const x1 = Math.max(0, Math.min(canvasWidth, Math.ceil(cx + halfW)));
+  const y1 = Math.max(0, Math.min(canvasHeight, Math.ceil(cy + halfH)));
+
+  return {
+    x: x0,
+    y: y0,
+    width: Math.max(0, x1 - x0),
+    height: Math.max(0, y1 - y0)
+  };
+}
+
+/**
  * Synchronously renders a source crop onto a canonical portrait 4x6 canvas.
  * Always produces a targetWidth x targetHeight (1200x1800) white-backed canvas
  * with optional quiet-zone margin padding and thermal enhancement preset.
@@ -181,7 +350,7 @@ export function renderCroppedLabelToCanvas(
   } = {}
 ) {
   if (!canvas || !cropSpec || !cropSpec.source) return null;
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return null;
 
   const { source, sx, sy, sw, sh } = cropSpec;
@@ -223,14 +392,17 @@ export function renderCroppedLabelToCanvas(
     typeof ctx.getImageData === 'function' &&
     typeof ctx.putImageData === 'function'
   ) {
-    const imageData = ctx.getImageData(
-      0,
-      0,
-      layout.canvasWidth,
-      layout.canvasHeight
-    );
-    applyThermalEnhancement(imageData, thermalPreset);
-    ctx.putImageData(imageData, 0, 0);
+    const rect = computeDrawnContentRect(layout);
+    if (rect.width > 0 && rect.height > 0) {
+      const imageData = ctx.getImageData(
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height
+      );
+      applyThermalEnhancement(imageData, thermalPreset);
+      ctx.putImageData(imageData, rect.x, rect.y);
+    }
   }
 
   return layout;
