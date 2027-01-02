@@ -125,11 +125,23 @@ test('App.css hides .print-sheet on screen and configures 4in x 6in @media print
 
   const printBlock = appCss.slice(appCss.indexOf('@media print'));
   assert.match(printBlock, /@page\s*\{[\s\S]*?size:\s*4in 6in;[\s\S]*?margin:\s*0;/);
+  assert.match(
+    printBlock,
+    /html,\s*body,\s*#root\s*\{[\s\S]*?color-scheme:\s*light;[\s\S]*?background:\s*var\(--label-paper\);[\s\S]*?background-color:\s*var\(--label-paper\);[\s\S]*?color:\s*var\(--label-ink\);[\s\S]*?print-color-adjust:\s*exact;[\s\S]*?-webkit-print-color-adjust:\s*exact;/
+  );
   assert.match(printBlock, /\.workbench-page/);
+  assert.match(printBlock, /\.crop-modal-backdrop/);
+  assert.match(printBlock, /\.global-drop-overlay/);
   assert.match(printBlock, /section\.seo-guide/);
   assert.match(printBlock, /footer\.app-footer/);
-  assert.match(printBlock, /background(?:-color)?:\s*transparent/);
+  assert.match(printBlock, /\.print-sheet\s*\{[\s\S]*?background:\s*var\(--label-paper\);/);
+  assert.match(printBlock, /\.print-page\s*\{[\s\S]*?background:\s*var\(--label-paper\);/);
+  assert.doesNotMatch(printBlock, /background(?:-color)?:\s*transparent/);
   assert.match(printBlock, /\.print-sheet-img\s*\{[\s\S]*?object-fit:\s*contain;/);
+  assert.match(printBlock, /\.print-sheet-img\s*\{[\s\S]*?image-rendering:\s*crisp-edges;/);
+  assert.match(printBlock, /\.print-sheet-img\s*\{[\s\S]*?print-color-adjust:\s*exact;/);
+  assert.match(printBlock, /\.print-sheet-img\s*\{[\s\S]*?-webkit-print-color-adjust:\s*exact;/);
+  assert.match(printBlock, /\.print-sheet-img\s*\{[\s\S]*?background:\s*var\(--label-paper\);/);
   assert.match(printBlock, /\.print-sheet-img\s*\{[\s\S]*?border:\s*0;/);
   assert.match(printBlock, /\.print-sheet-img\s*\{[\s\S]*?box-shadow:\s*none;/);
 
