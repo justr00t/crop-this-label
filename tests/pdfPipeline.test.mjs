@@ -18,7 +18,8 @@ import {
   setModalPageCacheEntry,
   clearModalPageCache,
   mapBoundingBoxToFullRes,
-  extractDetectionImageData
+  extractDetectionImageData,
+  isDrawableCanvasSource
 } from '../src/utils/pdfPipeline.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -427,4 +428,74 @@ test('ManualCropModal coalesces pointermove via requestAnimationFrame and stabil
   const resizeKeySource = modalSource.slice(resizeKeyStart, lockedStart);
   assert.doesNotMatch(cropKeySource, /\[[^\]]*\bcropBox\b[^\]]*\]/);
   assert.doesNotMatch(resizeKeySource, /\[[^\]]*\bcropBox\b[^\]]*\]/);
+});
+
+test('isDrawableCanvasSource rejects null, 0x0 evicted canvases, and unloaded images while accepting valid sources', () => {
+  assert.equal(isDrawableCanvasSource(null), false);
+  assert.equal(isDrawableCanvasSource(undefined), false);
+  assert.equal(isDrawableCanvasSource('canvas'), false);
+  assert.equal(isDrawableCanvasSource({}), false);
+
+  // Evicted / zeroed canvases
+  assert.equal(isDrawableCanvasSource({ width: 0, height: 0 }), false);
+  assert.equal(isDrawableCanvasSource({ width: 2448, height: 0 }), false);
+  assert.equal(isDrawableCanvasSource({ width: 0, height: 3168 }), false);
+  assert.equal(isDrawableCanvasSource({ width: -10, height: 100 }), false);
+  assert.equal(isDrawableCanvasSource({ width: Number.NaN, height: 100 }), false);
+  assert.equal(isDrawableCanvasSource({ width: Number.POSITIVE_INFINITY, height: 100 }), false);
+
+  // Unloaded / broken HTMLImageElement (naturalWidth === 0 even if layout width > 0)
+  assert.equal(
+    isDrawableCanvasSource({ naturalWidth: 0, naturalHeight: 0, width: 300, height: 150 }),
+    false
+  );
+  assert.equal(
+    isDrawableCanvasSource({ naturalWidth: 1200, naturalHeight: 0 }),
+    false
+  );
+
+  // Valid canvases and loaded images
+  assert.equal(isDrawableCanvasSource({ width: 2448, height: 3168 }), true);
+  assert.equal(isDrawableCanvasSource({ width: 1, height: 1 }), true);
+  assert.equal(isDrawableCanvasSource({ naturalWidth: 2000, naturalHeight: 3000 }), true);
+  assert.equal(
+    isDrawableCanvasSource({ naturalWidth: 2560, naturalHeight: 1080, width: 800, height: 338 }),
+    true
+  );
+});
+
+test('App.jsx stores PDF page metadata on activeCropRef and re-hydrates evicted PDF canvases in rerenderActiveCrop', () => {
+  const appSource = fs.readFileSync(path.join(repoRoot, 'src/App.jsx'), 'utf8');
+
+  const drawOutputStart = appSource.indexOf('const drawCroppedOutput = useCallback(');
+  const drawOutputEnd = appSource.indexOf('const renderDetectionToOffscreenCanvas = useCallback(');
+  assert.ok(drawOutputStart > 0 && drawOutputEnd > drawOutputStart);
+  const drawOutputBlock = appSource.slice(drawOutputStart, drawOutputEnd);
+  assert.match(drawOutputBlock, /pageIndex\s*=\s*null/);
+  assert.match(drawOutputBlock, /sourceType\s*=\s*null/);
+  assert.match(
+    drawOutputBlock,
+    /activeCropRef\.current\s*=\s*cropSpec;/
+  );
+
+  const rerenderStart = appSource.indexOf('const rerenderActiveCrop = useCallback(');
+  const rotateStart = appSource.indexOf('const handleRotate =');
+  assert.ok(rerenderStart > 0 && rotateStart > rerenderStart);
+  const rerenderBlock = appSource.slice(rerenderStart, rotateStart);
+  assert.match(
+    rerenderBlock,
+    /if\s*\(\s*activeCrop\s*&&\s*isDrawableCanvasSource\(activeCrop\.source\)\s*\)/
+  );
+  assert.match(
+    rerenderBlock,
+    /activeCrop\.sourceType\s*===\s*'pdf'/
+  );
+  assert.match(
+    rerenderBlock,
+    /renderFullResPdfPage\(activeCrop\.pageIndex,\s*isStale,\s*cropQueueId\)/
+  );
+  assert.match(
+    rerenderBlock,
+    /if\s*\(\s*!isDrawableCanvasSource\(freshCanvas\)\s*\|\|\s*isStale\(\)\s*\)\s*return;/
+  );
 });

@@ -21,6 +21,7 @@ import {
   computeSlotLabelPlacement,
   packDetectionsIntoSheets,
   isWithinCanvasGuardrails,
+  drawLabelInSheetSlot,
   renderPresetToCanvas
 } from '../src/utils/sheetImposition.js';
 import {
@@ -527,4 +528,62 @@ test('index.html documents both thermal presets and desktop multi-up Letter/A4 s
   assert.match(html, /4-up/i);
   assert.match(html, /Letter/i);
   assert.match(html, /A4/);
+});
+
+test('drawLabelInSheetSlot and renderPresetToCanvas return null without calling drawImage for 0x0 evicted canvases', () => {
+  const letter2up = getPresetById('letter-2up');
+  const zeroedCrop = {
+    source: { width: 0, height: 0 },
+    sx: 0,
+    sy: 0,
+    sw: 1000,
+    sh: 1500
+  };
+
+  // Direct drawLabelInSheetSlot call returns null and does not call drawImage
+  const slotCanvas = createMockCanvas();
+  const ctx = slotCanvas.getContext('2d');
+  const placement = drawLabelInSheetSlot(ctx, letter2up, 0, zeroedCrop, 0);
+  assert.equal(placement, null);
+  assert.equal(slotCanvas.calls.filter((c) => c.op === 'drawImage').length, 0);
+
+  // Sheet renderPresetToCanvas with only a 0x0 source returns null without drawing cut guides
+  const sheetCanvas = createMockCanvas();
+  const sheetResult = renderPresetToCanvas(
+    sheetCanvas,
+    letter2up,
+    [{ slotIndex: 0, cropSpec: zeroedCrop, rotationDeg: 0 }],
+    { showCutGuides: true }
+  );
+  assert.equal(sheetResult, null);
+  assert.equal(sheetCanvas.calls.filter((c) => c.op === 'drawImage').length, 0);
+  assert.equal(sheetCanvas.calls.filter((c) => c.op === 'stroke').length, 0);
+
+  // Thermal renderPresetToCanvas with a 0x0 source also returns null cleanly
+  const thermalCanvas = createMockCanvas();
+  const thermalResult = renderPresetToCanvas(
+    thermalCanvas,
+    getPresetById('4x6'),
+    [{ slotIndex: 0, cropSpec: zeroedCrop, rotationDeg: 0 }]
+  );
+  assert.equal(thermalResult, null);
+  assert.equal(thermalCanvas.calls.length, 0);
+
+  // Valid canvas source succeeds
+  const validCanvas = createMockCanvas();
+  const validResult = renderPresetToCanvas(
+    validCanvas,
+    letter2up,
+    [
+      {
+        slotIndex: 0,
+        cropSpec: { source: { width: 2448, height: 3168 }, sx: 0, sy: 0, sw: 1000, sh: 1500 },
+        rotationDeg: 0
+      }
+    ],
+    { showCutGuides: true }
+  );
+  assert.ok(validResult);
+  assert.equal(validResult.placements.length, 1);
+  assert.equal(validCanvas.calls.filter((c) => c.op === 'drawImage').length, 1);
 });

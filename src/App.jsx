@@ -58,6 +58,7 @@ import {
   clearModalPageCache,
   mapBoundingBoxToFullRes,
   extractDetectionImageData,
+  isDrawableCanvasSource,
   canvasToBlob,
   canvasToObjectUrl
 } from './utils/pdfPipeline';
@@ -1206,7 +1207,15 @@ function App() {
           fullCanvas.width,
           fullCanvas.height
         );
-        return { source: fullCanvas, sx, sy, sw, sh };
+        return {
+          source: fullCanvas,
+          sx,
+          sy,
+          sw,
+          sh,
+          pageIndex,
+          sourceType: 'pdf'
+        };
       }
       if (bucket.sourceImage) {
         const img = bucket.sourceImage;
@@ -1219,7 +1228,15 @@ function App() {
           fullWidth,
           fullHeight
         );
-        return { source: img, sx, sy, sw, sh };
+        return {
+          source: img,
+          sx,
+          sy,
+          sw,
+          sh,
+          pageIndex,
+          sourceType: sourceType || 'image'
+        };
       }
       return null;
     },
@@ -1291,12 +1308,23 @@ function App() {
       savedRotationDeg = 0,
       mode = fitModeRef.current,
       preset = thermalPresetRef.current,
-      margin = marginMmRef.current
+      margin = marginMmRef.current,
+      pageIndex = null,
+      sourceType = null
     ) => {
       const canvas = processedCanvasRef.current;
       if (!canvas) return false;
 
-      const cropSpec = { source, sx, sy, sw, sh, queueItemId };
+      const cropSpec = {
+        source,
+        sx,
+        sy,
+        sw,
+        sh,
+        queueItemId,
+        pageIndex,
+        sourceType
+      };
       activeCropRef.current = cropSpec;
 
       const currentPreset = getPresetById(presetIdRef.current);
@@ -1726,7 +1754,12 @@ function App() {
             targetQueueId,
             seq,
             detection.id,
-            savedRotation
+            savedRotation,
+            fitModeRef.current,
+            thermalPresetRef.current,
+            marginMmRef.current,
+            pageIndex,
+            'pdf'
           );
         } else if (bucket.sourceImage) {
           const img = bucket.sourceImage;
@@ -1748,7 +1781,12 @@ function App() {
             targetQueueId,
             seq,
             detection.id,
-            savedRotation
+            savedRotation,
+            fitModeRef.current,
+            thermalPresetRef.current,
+            marginMmRef.current,
+            pageIndex,
+            sourceType || 'image'
           );
         } else {
           throw new Error('Source image is no longer available.');
@@ -3186,7 +3224,7 @@ function App() {
         return true;
       };
 
-      if (activeCrop) {
+      if (activeCrop && isDrawableCanvasSource(activeCrop.source)) {
         return renderWithCropSpec(activeCrop);
       }
 
@@ -3197,9 +3235,34 @@ function App() {
         activeLabelIdRef.current !== targetLabelId ||
         !isMountedRef.current;
 
+      if (
+        activeCrop &&
+        activeCrop.sourceType === 'pdf' &&
+        Number.isFinite(activeCrop.pageIndex)
+      ) {
+        const cropQueueId = activeCrop.queueItemId || targetQueueId;
+        renderFullResPdfPage(activeCrop.pageIndex, isStale, cropQueueId)
+          .then((freshCanvas) => {
+            if (!isDrawableCanvasSource(freshCanvas) || isStale()) return;
+            const refreshedCrop = {
+              ...activeCrop,
+              source: freshCanvas,
+              queueItemId: cropQueueId
+            };
+            activeCropRef.current = refreshedCrop;
+            renderWithCropSpec(refreshedCrop);
+          })
+          .catch(() => {});
+        return true;
+      }
+
+      if (!activeDetection || !targetQueueId) {
+        return false;
+      }
+
       resolveCropSpecForDetection(activeDetection, isStale, targetQueueId)
         .then((resolved) => {
-          if (!resolved || isStale()) return;
+          if (!resolved || !isDrawableCanvasSource(resolved.source) || isStale()) return;
           const hydratedCrop = { ...resolved, queueItemId: targetQueueId };
           activeCropRef.current = hydratedCrop;
           renderWithCropSpec(hydratedCrop);
@@ -3210,6 +3273,7 @@ function App() {
     [
       commitProcessedCanvasRender,
       composeSheetDetectionsToCanvas,
+      renderFullResPdfPage,
       resolveAutoPackSheetSlots,
       resolveCropSpecForDetection
     ]

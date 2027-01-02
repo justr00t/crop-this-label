@@ -201,6 +201,56 @@ test('getOrRenderFullResPage clears in-flight entry on error so subsequent retri
   assert.equal(result, recovered);
 });
 
+test('getOrRenderFullResPage discards zeroed cached canvases and re-renders the evicted page cleanly', async () => {
+  const zeroedCached = makeCanvas('stale-zeroed', 0, 0);
+  const bucket = {
+    released: false,
+    fullPageCanvasCache: new Map([[0, zeroedCached]]),
+    fullPageRenderPromises: new Map()
+  };
+
+  let renderCalls = 0;
+  const freshCanvas = makeCanvas('rehydrated-page-0', 2448, 3168);
+  const result = await getOrRenderFullResPage({
+    bucket,
+    pageIndex: 0,
+    renderPage: async () => {
+      renderCalls += 1;
+      return freshCanvas;
+    }
+  });
+
+  assert.equal(renderCalls, 1, 'Zeroed cached canvas must trigger a fresh page render');
+  assert.equal(result, freshCanvas);
+  assert.equal(bucket.fullPageCanvasCache.get(0), freshCanvas);
+
+  // Evicting page 0 by filling cache past maxEntries zeroes page 0; requesting page 0 again re-hydrates it
+  for (let p = 1; p <= MAX_FULL_PAGE_CANVAS_CACHE; p += 1) {
+    await getOrRenderFullResPage({
+      bucket,
+      pageIndex: p,
+      renderPage: async () => makeCanvas(`page-${p}`, 2448, 3168)
+    });
+  }
+  assert.equal(freshCanvas.width, 0);
+  assert.equal(freshCanvas.height, 0);
+  assert.equal(bucket.fullPageCanvasCache.has(0), false);
+
+  const rehydratedAgain = makeCanvas('rehydrated-again-page-0', 2448, 3168);
+  const recovered = await getOrRenderFullResPage({
+    bucket,
+    pageIndex: 0,
+    renderPage: async () => {
+      renderCalls += 1;
+      return rehydratedAgain;
+    }
+  });
+  assert.equal(renderCalls, 2);
+  assert.equal(recovered, rehydratedAgain);
+  assert.equal(recovered.width, 2448);
+  assert.equal(recovered.height, 3168);
+});
+
 test('croppedCache matching checks all 5 render parameters (rotationDeg, fitMode, thermalPreset, marginMm, presetId)', () => {
   const blob = new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' });
   const baseParams = {

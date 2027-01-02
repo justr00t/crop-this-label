@@ -197,6 +197,29 @@ export function extractDetectionImageData(source, targetSize = DETECTION_SIZE) {
 }
 
 /**
+ * Returns true only when `source` is a non-null drawable canvas/image source
+ * with finite positive width and height (rejecting evicted 0x0 canvases and
+ * unloaded/broken images).
+ */
+export function isDrawableCanvasSource(source) {
+  if (!source || typeof source !== 'object') return false;
+  const width =
+    typeof source.naturalWidth === 'number'
+      ? source.naturalWidth
+      : source.width;
+  const height =
+    typeof source.naturalHeight === 'number'
+      ? source.naturalHeight
+      : source.height;
+  return (
+    Number.isFinite(width) &&
+    Number.isFinite(height) &&
+    width > 0 &&
+    height > 0
+  );
+}
+
+/**
  * Encodes a canvas to a Blob via asynchronous canvas.toBlob (no synchronous toDataURL).
  */
 export function canvasToBlob(canvas, mimeType = 'image/jpeg', quality = 0.85) {

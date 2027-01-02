@@ -1,3 +1,5 @@
+import { isDrawableCanvasSource } from './pdfPipeline.js';
+
 export const LABEL_TARGET_WIDTH = 1200;
 export const LABEL_TARGET_HEIGHT = 1800;
 export const LABEL_DPI = 300;
@@ -437,7 +439,7 @@ export function renderCroppedLabelToCanvas(
     targetHeight = LABEL_TARGET_HEIGHT
   } = {}
 ) {
-  if (!canvas || !cropSpec || !cropSpec.source) return null;
+  if (!canvas || !cropSpec || !isDrawableCanvasSource(cropSpec.source)) return null;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return null;
 

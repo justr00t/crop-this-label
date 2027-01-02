@@ -1,4 +1,5 @@
 import { clearCanvas } from './pdfExport.js';
+import { isDrawableCanvasSource } from './pdfPipeline.js';
 
 export const MAX_FULL_PAGE_CANVAS_CACHE = 4;
 
@@ -168,7 +169,10 @@ export async function getOrRenderFullResPage({
 
   const cached = getLruCanvas(bucket.fullPageCanvasCache, pageIndex);
   if (cached) {
-    return isStale() ? null : cached;
+    if (isDrawableCanvasSource(cached)) {
+      return isStale() ? null : cached;
+    }
+    bucket.fullPageCanvasCache?.delete(pageIndex);
   }
 
   if (!bucket.fullPageRenderPromises) {
@@ -182,7 +186,11 @@ export async function getOrRenderFullResPage({
     if (!canvas || isStale() || bucket.released) {
       return null;
     }
-    return getLruCanvas(bucket.fullPageCanvasCache, pageIndex) || canvas;
+    const resolved = getLruCanvas(bucket.fullPageCanvasCache, pageIndex);
+    if (isDrawableCanvasSource(resolved)) {
+      return resolved;
+    }
+    return isDrawableCanvasSource(canvas) ? canvas : null;
   }
 
   const staleChecks = [isStale];
