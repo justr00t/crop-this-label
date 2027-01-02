@@ -1,6 +1,7 @@
 export const LABEL_TARGET_WIDTH = 1200;
 export const LABEL_TARGET_HEIGHT = 1800;
 export const LABEL_DPI = 300;
+export const AUTO_ORIENT_DEADBAND_RATIO = 1.08;
 
 export const FIT_MODES = {
   FIT: 'fit',
@@ -73,6 +74,40 @@ export function marginMmToPixels(marginMm = 0, dpi = LABEL_DPI) {
 export function normalizeRotationDeg(deg = 0) {
   const numeric = Number.isFinite(deg) ? deg : 0;
   return ((numeric % 360) + 360) % 360;
+}
+
+/**
+ * Resolves automatic 90° clockwise rotation by matching source and target orientations.
+ * Skips rotation when either source or target aspect ratio is within the deadband
+ * (such as near-square detections or square presets like 4x4).
+ */
+export function resolveAutoOrientation(
+  srcW,
+  srcH,
+  targetW,
+  targetH,
+  deadbandRatio = AUTO_ORIENT_DEADBAND_RATIO
+) {
+  const safeSrcW = Number.isFinite(srcW) && srcW > 0 ? srcW : 1;
+  const safeSrcH = Number.isFinite(srcH) && srcH > 0 ? srcH : 1;
+  const safeTargetW = Number.isFinite(targetW) && targetW > 0 ? targetW : 1;
+  const safeTargetH = Number.isFinite(targetH) && targetH > 0 ? targetH : 1;
+  const safeDeadband =
+    Number.isFinite(deadbandRatio) && deadbandRatio >= 1
+      ? deadbandRatio
+      : AUTO_ORIENT_DEADBAND_RATIO;
+
+  const srcAspect = Math.max(safeSrcW, safeSrcH) / Math.min(safeSrcW, safeSrcH);
+  const targetAspect =
+    Math.max(safeTargetW, safeTargetH) / Math.min(safeTargetW, safeTargetH);
+
+  if (srcAspect <= safeDeadband || targetAspect <= safeDeadband) {
+    return 0;
+  }
+
+  const srcIsLandscape = safeSrcW > safeSrcH;
+  const targetIsLandscape = safeTargetW > safeTargetH;
+  return srcIsLandscape !== targetIsLandscape ? 90 : 0;
 }
 
 function applyThermalLut32Rounded(pixels32, lut32) {
@@ -228,10 +263,11 @@ export function applyThermalEnhancement(
 
 /**
  * Computes draw dimensions and rotation for rendering a cropped region [sx, sy, sw, sh]
- * onto a canonical portrait 4x6 canvas (default 1200x1800) with enforced quiet-zone padding.
+ * onto a target canvas (default 1200x1800) with enforced quiet-zone padding.
  *
- * Wide detections (sw > sh) are automatically oriented 90° clockwise to portrait before
- * applying any user rotationDeg.
+ * Source crops are automatically oriented 90° clockwise to match the target printable
+ * orientation when both source and target fall outside the aspect-ratio deadband,
+ * before applying any user rotationDeg.
  * - 'fit' (default): uniform contain scaling preserving exact source aspect ratio with
  *   at least MIN_QUIET_ZONE_MM (2 mm / 24 px at 300 DPI) of white quiet-zone padding,
  *   honoring larger user-selected margins.
@@ -263,7 +299,7 @@ export function computeLabelDrawLayout({
   const printableW = Math.max(1, safeTargetW - effectiveMarginPx * 2);
   const printableH = Math.max(1, safeTargetH - effectiveMarginPx * 2);
 
-  const baseRotation = safeSw > safeSh ? 90 : 0;
+  const baseRotation = resolveAutoOrientation(safeSw, safeSh, printableW, printableH);
   const totalRotation = normalizeRotationDeg(baseRotation + rotationDeg);
   const isQuarterTurn = totalRotation % 180 !== 0;
 
