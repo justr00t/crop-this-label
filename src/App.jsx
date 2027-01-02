@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, lazy, Suspense } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, lazy, Suspense } from 'react';
 import {
   Upload,
   Crop,
@@ -67,8 +67,7 @@ import {
   createCropCacheEntry,
   getMatchingCroppedCacheEntry,
   getOrRenderFullResPage,
-  groupEntriesByPage,
-  resolveSinglePdfExportSource
+  groupEntriesByPage
 } from './utils/exportCache';
 import {
   PDF_PAGE_BATCH_SIZE,
@@ -126,6 +125,12 @@ import {
   detectBrowserFamily,
   buildGitHubIssueUrl
 } from './utils/errorRecovery';
+import {
+  buildSheetCompositionSignature,
+  computePreviewCanvasSize,
+  paintCanvasToPreview,
+  createActivePngExportCache
+} from './utils/stagePreview';
 import './App.css';
 
 let pdfjsPromise = null;
@@ -236,7 +241,7 @@ function App() {
   const [activeQueueId, setActiveQueueId] = useState(null);
   const [sourceFileName, setSourceFileName] = useState('Waiting for file');
   const [originalImage, setOriginalImage] = useState(null);
-  const [processedImage, setProcessedImage] = useState(null);
+  const [hasProcessedOutput, setHasProcessedOutput] = useState(false);
   const [allDetections, setAllDetections] = useState([]);
   const [detectionIndex, setDetectionIndex] = useState(0);
   const [rotationDeg, setRotationDeg] = useState(defaultRotationDeg);
@@ -300,8 +305,14 @@ function App() {
   const fileInputRef = useRef(null);
   const candidateOptionRefs = useRef([]);
   const processedCanvasRef = useRef(null);
-  const processedImageUrlRef = useRef(null);
+  const previewCanvasRef = useRef(null);
+  const stageFrameRef = useRef(null);
+  const hasProcessedOutputRef = useRef(false);
+  const processedRenderVersionRef = useRef(0);
   const processedImageSeqRef = useRef(0);
+  const activeSheetSignatureRef = useRef(null);
+  const lastPaintedPreviewRef = useRef({ version: -1, width: 0, height: 0 });
+  const activePngExportCacheRef = useRef(null);
   const pendingPrintUrlsRef = useRef(new Map());
   const deferredRevokeUrlsRef = useRef(new Set());
   const printImageRef = useRef(null);
@@ -745,25 +756,118 @@ function App() {
     return worker;
   }, [announce]);
 
-  const isUrlCached = useCallback((url) => {
-    if (!url) return false;
-    for (const bucket of queueResourcesRef.current.values()) {
-      for (const entry of bucket.croppedCache.values()) {
-        if (entry.url === url) return true;
-      }
+  const getActivePngExportCache = useCallback(() => {
+    if (!activePngExportCacheRef.current) {
+      activePngExportCacheRef.current = createActivePngExportCache({
+        revokeObjectURL: revokeProcessedImageUrl
+      });
     }
-    return false;
+    return activePngExportCacheRef.current;
+  }, [revokeProcessedImageUrl]);
+
+  const clearActivePngExport = useCallback(() => {
+    activePngExportCacheRef.current?.clear();
   }, []);
 
-  const releaseProcessedImageUrl = useCallback(
-    (nextUrl = null) => {
-      const prevUrl = processedImageUrlRef.current;
-      processedImageUrlRef.current = nextUrl;
-      if (prevUrl && prevUrl !== nextUrl && !isUrlCached(prevUrl)) {
-        revokeProcessedImageUrl(prevUrl);
-      }
+  const paintPreviewCanvas = useCallback((force = false) => {
+    const sourceCanvas = processedCanvasRef.current;
+    const previewCanvas = previewCanvasRef.current;
+    if (!sourceCanvas || !previewCanvas || !hasProcessedOutputRef.current) {
+      return false;
+    }
+    const srcW = sourceCanvas.width || 0;
+    const srcH = sourceCanvas.height || 0;
+    if (srcW <= 0 || srcH <= 0) {
+      return false;
+    }
+
+    const containerEl = stageFrameRef.current || previewCanvas.parentElement;
+    const rect =
+      containerEl && typeof containerEl.getBoundingClientRect === 'function'
+        ? containerEl.getBoundingClientRect()
+        : { width: 0, height: 0 };
+    const dpr =
+      typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+
+    const targetSize = computePreviewCanvasSize({
+      sourceWidth: srcW,
+      sourceHeight: srcH,
+      containerWidth: rect.width,
+      containerHeight: rect.height,
+      devicePixelRatio: dpr
+    });
+    if (targetSize.width <= 0 || targetSize.height <= 0) {
+      return false;
+    }
+
+    const version = processedRenderVersionRef.current;
+    const prevPainted = lastPaintedPreviewRef.current;
+    if (
+      !force &&
+      prevPainted.version === version &&
+      prevPainted.width === targetSize.width &&
+      prevPainted.height === targetSize.height
+    ) {
+      return true;
+    }
+
+    const painted = paintCanvasToPreview(sourceCanvas, previewCanvas, {
+      containerWidth: rect.width,
+      containerHeight: rect.height,
+      devicePixelRatio: dpr
+    });
+    if (!painted) {
+      return false;
+    }
+
+    lastPaintedPreviewRef.current = {
+      version,
+      width: painted.width,
+      height: painted.height
+    };
+    return true;
+  }, []);
+
+  const commitProcessedCanvasRender = useCallback(
+    ({ sheetSignature = null } = {}) => {
+      processedRenderVersionRef.current += 1;
+      activeSheetSignatureRef.current = sheetSignature;
+      clearActivePngExport();
+      hasProcessedOutputRef.current = true;
+      setHasProcessedOutput(true);
+      paintPreviewCanvas(true);
     },
-    [revokeProcessedImageUrl, isUrlCached]
+    [clearActivePngExport, paintPreviewCanvas]
+  );
+
+  const clearProcessedOutput = useCallback(() => {
+    processedRenderVersionRef.current += 1;
+    activeSheetSignatureRef.current = null;
+    lastPaintedPreviewRef.current = { version: -1, width: 0, height: 0 };
+    clearActivePngExport();
+    hasProcessedOutputRef.current = false;
+    setHasProcessedOutput(false);
+    if (printImageRef.current) {
+      printImageRef.current.removeAttribute('src');
+    }
+  }, [clearActivePngExport]);
+
+  const ensureActivePngExport = useCallback(
+    async ({ runId = activeRunIdRef.current, version = processedRenderVersionRef.current } = {}) => {
+      const canvas = processedCanvasRef.current;
+      if (!canvas || !hasProcessedOutputRef.current) {
+        return null;
+      }
+      const isStale = () =>
+        !isMountedRef.current ||
+        activeRunIdRef.current !== runId ||
+        processedRenderVersionRef.current !== version;
+      if (isStale()) {
+        return null;
+      }
+      return getActivePngExportCache().ensure(canvas, version, isStale);
+    },
+    [getActivePngExportCache]
   );
 
   const releaseCroppedCache = useCallback(() => {
@@ -809,11 +913,7 @@ function App() {
       if (prev) {
         prev.blob = null;
       }
-      if (
-        prev &&
-        prev.url !== url &&
-        processedImageUrlRef.current !== prev.url
-      ) {
+      if (prev && prev.url !== url) {
         revokeProcessedImageUrl(prev.url);
       }
     },
@@ -829,7 +929,7 @@ function App() {
       if (!prev) return;
       prev.blob = null;
       bucket.croppedCache.delete(labelId);
-      if (prev.url && processedImageUrlRef.current !== prev.url) {
+      if (prev.url) {
         revokeProcessedImageUrl(prev.url);
       }
     },
@@ -940,38 +1040,26 @@ function App() {
     });
   }, []);
 
-  const publishCanvasBlob = useCallback(
-    (canvas, seq, onSuccess, cacheMeta = null) => {
-      if (!canvas) return;
-      canvas.toBlob((blob) => {
-        if (!blob) return;
-        const nextUrl = URL.createObjectURL(blob);
-        if (processedImageSeqRef.current !== seq) {
-          URL.revokeObjectURL(nextUrl);
-          return;
-        }
-        if (cacheMeta?.labelId && cacheMeta?.queueItemId) {
-          setCachedCropUrl(
-            cacheMeta.queueItemId,
-            cacheMeta.labelId,
-            nextUrl,
-            cacheMeta.rotationDeg || 0,
-            cacheMeta.fitMode || fitModeRef.current,
-            cacheMeta.thermalPreset || thermalPresetRef.current,
-            cacheMeta.marginMm ?? marginMmRef.current,
-            cacheMeta.presetId || presetIdRef.current,
-            blob,
-            cacheMeta.geometryFingerprint || ''
-          );
-        }
-        releaseProcessedImageUrl(nextUrl);
-        setProcessedImage(nextUrl);
-        if (onSuccess) {
-          onSuccess();
-        }
-      }, 'image/png');
-    },
-    [releaseProcessedImageUrl, setCachedCropUrl]
+  const resolveAutoPackSheetSlots = useCallback(
+    (chunk, activeRotationDeg = rotationDegRef.current) =>
+      chunk.map((cand, slotIdx) => {
+        if (!cand) return null;
+        const candQueueId = cand.queueItemId || activeQueueIdRef.current;
+        const queueItem = queueRef.current.find((q) => q.id === candQueueId);
+        const savedRot =
+          cand.id === activeLabelIdRef.current
+            ? activeRotationDeg
+            : queueItem?.labelStateById?.[cand.id]?.rotationDeg ??
+              labelStateByIdRef.current[cand.id]?.rotationDeg ??
+              defaultRotationDegRef.current;
+        return {
+          slotIndex: slotIdx,
+          queueItemId: candQueueId || '',
+          detectionId: cand.id || '',
+          rotationDeg: normalizeRotationDeg(savedRot)
+        };
+      }),
+    []
   );
 
   const drawCroppedToCanvas = useCallback(
@@ -1179,8 +1267,7 @@ function App() {
       savedRotationDeg = 0,
       mode = fitModeRef.current,
       preset = thermalPresetRef.current,
-      margin = marginMmRef.current,
-      geometryFingerprint = ''
+      margin = marginMmRef.current
     ) => {
       const canvas = processedCanvasRef.current;
       if (!canvas) return false;
@@ -1222,6 +1309,22 @@ function App() {
           Math.floor(detectionIndexRef.current / currentPreset.slots)
         );
         const chunk = sheets[sheetIdx] || [];
+        const sheetSignature = buildSheetCompositionSignature({
+          presetId: currentPreset.id,
+          placement: 'auto',
+          showCutGuides: showCutGuidesRef.current,
+          slots: resolveAutoPackSheetSlots(chunk, savedRotationDeg)
+        });
+        if (
+          hasProcessedOutputRef.current &&
+          activeSheetSignatureRef.current === sheetSignature &&
+          canvas.width === currentPreset.widthPx &&
+          canvas.height === currentPreset.heightPx
+        ) {
+          onRenderReady();
+          return true;
+        }
+
         const isStale = () =>
           activeQueueIdRef.current !== queueItemId ||
           processedImageSeqRef.current !== seq ||
@@ -1236,9 +1339,37 @@ function App() {
         )
           .then((ok) => {
             if (!ok || isStale()) return;
-            publishCanvasBlob(canvas, seq, onRenderReady, null);
+            commitProcessedCanvasRender({ sheetSignature });
+            onRenderReady();
           })
           .catch(() => {});
+        return true;
+      }
+
+      const singleSheetSignature = isSheet
+        ? buildSheetCompositionSignature({
+            presetId: currentPreset.id,
+            placement: 'single',
+            showCutGuides: showCutGuidesRef.current,
+            slots: [
+              {
+                slotIndex: selectedSlotRef.current,
+                queueItemId: queueItemId || '',
+                detectionId: labelId || activeLabelIdRef.current || '',
+                rotationDeg: savedRotationDeg
+              }
+            ]
+          })
+        : null;
+
+      if (
+        isSheet &&
+        hasProcessedOutputRef.current &&
+        activeSheetSignatureRef.current === singleSheetSignature &&
+        canvas.width === currentPreset.widthPx &&
+        canvas.height === currentPreset.heightPx
+      ) {
+        onRenderReady();
         return true;
       }
 
@@ -1265,26 +1396,16 @@ function App() {
           });
       if (!layout) return false;
 
-      publishCanvasBlob(
-        canvas,
-        seq,
-        onRenderReady,
-        !isSheet && labelId && queueItemId
-          ? {
-              queueItemId,
-              labelId,
-              rotationDeg: savedRotationDeg,
-              fitMode: mode,
-              thermalPreset: preset,
-              marginMm: margin,
-              presetId: currentPreset.id,
-              geometryFingerprint
-            }
-          : null
-      );
+      commitProcessedCanvasRender({ sheetSignature: singleSheetSignature });
+      onRenderReady();
       return true;
     },
-    [publishCanvasBlob, announce, composeSheetDetectionsToCanvas]
+    [
+      commitProcessedCanvasRender,
+      announce,
+      composeSheetDetectionsToCanvas,
+      resolveAutoPackSheetSlots
+    ]
   );
 
   const renderDetectionToOffscreenCanvas = useCallback(
@@ -1548,28 +1669,6 @@ function App() {
           .catch(() => {});
       }
 
-      const currentPreset = getPresetById(presetIdRef.current);
-      const geometryFingerprint = buildCropGeometryFingerprint(detection);
-      const cached =
-        !isSheetPreset(currentPreset) && detection.id
-          ? getMatchingCroppedCacheEntry(bucket.croppedCache, detection.id, {
-              rotationDeg: savedRotation,
-              fitMode: fitModeRef.current,
-              thermalPreset: thermalPresetRef.current,
-              marginMm: marginMmRef.current,
-              presetId: currentPreset.id,
-              geometryFingerprint
-            })
-          : null;
-      if (cached) {
-        activeCropRef.current = null;
-        releaseProcessedImageUrl(cached.url);
-        setProcessedImage(cached.url);
-        setErrorMessage(null);
-        setStatus('success');
-        return;
-      }
-
       try {
         if (sourceType === 'pdf' && bucket.pdfDoc) {
           const fullCanvas = await renderFullResPdfPage(
@@ -1595,11 +1694,7 @@ function App() {
             targetQueueId,
             seq,
             detection.id,
-            savedRotation,
-            fitModeRef.current,
-            thermalPresetRef.current,
-            marginMmRef.current,
-            geometryFingerprint
+            savedRotation
           );
         } else if (bucket.sourceImage) {
           const img = bucket.sourceImage;
@@ -1621,11 +1716,7 @@ function App() {
             targetQueueId,
             seq,
             detection.id,
-            savedRotation,
-            fitModeRef.current,
-            thermalPresetRef.current,
-            marginMmRef.current,
-            geometryFingerprint
+            savedRotation
           );
         } else {
           throw new Error('Source image is no longer available.');
@@ -1647,7 +1738,6 @@ function App() {
     [
       renderFullResPdfPage,
       drawCroppedOutput,
-      releaseProcessedImageUrl,
       updateQueueItem,
       announce
     ]
@@ -1661,8 +1751,7 @@ function App() {
         setActiveQueueId(null);
         setSourceFileName('Waiting for file');
         setOriginalImage(null);
-        setProcessedImage(null);
-        releaseProcessedImageUrl(null);
+        clearProcessedOutput();
         allDetectionsRef.current = [];
         detectionIndexRef.current = 0;
         setAllDetections([]);
@@ -1711,8 +1800,7 @@ function App() {
         detectionIndexRef.current = 0;
         setAllDetections([]);
         setDetectionIndex(0);
-        setProcessedImage(null);
-        releaseProcessedImageUrl(null);
+        clearProcessedOutput();
         const bucket = queueResourcesRef.current.get(item.id);
         setOriginalImage(bucket?.pageThumbnails?.[0] || null);
         setErrorMessage(item.error || DEFAULT_ERROR_MESSAGE);
@@ -1726,8 +1814,7 @@ function App() {
       detectionIndexRef.current = 0;
       setAllDetections([]);
       setDetectionIndex(0);
-      setProcessedImage(null);
-      releaseProcessedImageUrl(null);
+      clearProcessedOutput();
       const bucket = queueResourcesRef.current.get(item.id);
       setOriginalImage(bucket?.pageThumbnails?.[0] || null);
       setErrorMessage(null);
@@ -1741,7 +1828,7 @@ function App() {
       }
       setStatus('processing');
     },
-    [applyCrop, releaseProcessedImageUrl]
+    [applyCrop, clearProcessedOutput]
   );
 
   const startModelInitialization = useCallback(
@@ -1814,10 +1901,38 @@ function App() {
   useEffect(() => {
     return () => {
       processedImageSeqRef.current += 1;
+      processedRenderVersionRef.current += 1;
       releaseCroppedCache();
-      releaseProcessedImageUrl(null);
+      clearActivePngExport();
     };
-  }, [releaseCroppedCache, releaseProcessedImageUrl]);
+  }, [releaseCroppedCache, clearActivePngExport]);
+
+  useLayoutEffect(() => {
+    if (!hasProcessedOutput) return;
+    paintPreviewCanvas();
+  }, [hasProcessedOutput, presetId, paintPreviewCanvas]);
+
+  useEffect(() => {
+    if (!hasProcessedOutput) return;
+    const handleResize = () => {
+      paintPreviewCanvas();
+    };
+    window.addEventListener('resize', handleResize);
+
+    const frameEl = stageFrameRef.current;
+    let observer = null;
+    if (frameEl && typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => {
+        paintPreviewCanvas();
+      });
+      observer.observe(frameEl);
+    }
+
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      observer?.disconnect();
+    };
+  }, [hasProcessedOutput, paintPreviewCanvas]);
 
   const clearWorkingState = useCallback(() => {
     processedImageSeqRef.current += 1;
@@ -1827,9 +1942,8 @@ function App() {
     queueRef.current = [];
     setQueue([]);
     releaseCroppedCache();
-    releaseProcessedImageUrl(null);
+    clearProcessedOutput();
     setOriginalImage(null);
-    setProcessedImage(null);
     allDetectionsRef.current = [];
     setAllDetections([]);
     detectionIndexRef.current = 0;
@@ -1862,7 +1976,7 @@ function App() {
     }
   }, [
     releaseCroppedCache,
-    releaseProcessedImageUrl,
+    clearProcessedOutput,
     rejectPendingWorkerRequests,
     releaseDocumentResources
   ]);
@@ -2237,8 +2351,7 @@ function App() {
         setSourceFileName(item.name);
         setErrorMessage(null);
         setOriginalImage(null);
-        setProcessedImage(null);
-        releaseProcessedImageUrl(null);
+        clearProcessedOutput();
         setScanningProgress({ current: 0, total: 1 });
         setStatus('processing');
         announce(`Scanning ${item.name} for shipping labels.`);
@@ -2371,7 +2484,7 @@ function App() {
     [
       getOrCreateResourceBucket,
       updateQueueItem,
-      releaseProcessedImageUrl,
+      clearProcessedOutput,
       processPdf,
       dispatchImageToWorker,
       syncActiveViewForItem,
@@ -2879,6 +2992,21 @@ function App() {
           Math.floor(detectionIndexRef.current / targetPreset.slots)
         );
         const chunk = sheets[sheetIdx] || [];
+        const sheetSignature = buildSheetCompositionSignature({
+          presetId: targetPreset.id,
+          placement: 'auto',
+          showCutGuides: nextShowCutGuides,
+          slots: resolveAutoPackSheetSlots(chunk, nextRotation)
+        });
+        if (
+          hasProcessedOutputRef.current &&
+          activeSheetSignatureRef.current === sheetSignature &&
+          canvas.width === targetPreset.widthPx &&
+          canvas.height === targetPreset.heightPx
+        ) {
+          return true;
+        }
+
         const isStale = () =>
           activeRunIdRef.current !== runId ||
           processedImageSeqRef.current !== seq ||
@@ -2894,9 +3022,35 @@ function App() {
         )
           .then((ok) => {
             if (!ok || isStale()) return;
-            publishCanvasBlob(canvas, seq, null, null);
+            commitProcessedCanvasRender({ sheetSignature });
           })
           .catch(() => {});
+        return true;
+      }
+
+      const singleSheetSignature = isSheet
+        ? buildSheetCompositionSignature({
+            presetId: targetPreset.id,
+            placement: 'single',
+            showCutGuides: nextShowCutGuides,
+            slots: [
+              {
+                slotIndex: nextSlot,
+                queueItemId: targetQueueId || '',
+                detectionId: targetLabelId || '',
+                rotationDeg: nextRotation
+              }
+            ]
+          })
+        : null;
+
+      if (
+        isSheet &&
+        hasProcessedOutputRef.current &&
+        activeSheetSignatureRef.current === singleSheetSignature &&
+        canvas.width === targetPreset.widthPx &&
+        canvas.height === targetPreset.heightPx
+      ) {
         return true;
       }
 
@@ -2906,7 +3060,6 @@ function App() {
 
       const seq = ++processedImageSeqRef.current;
       const runId = activeRunIdRef.current;
-      const geometryFingerprint = buildCropGeometryFingerprint(activeDetection);
 
       const renderWithCropSpec = (cropSpec) => {
         const layout = isSheet
@@ -2932,23 +3085,7 @@ function App() {
             });
         if (!layout) return false;
 
-        publishCanvasBlob(
-          canvas,
-          seq,
-          null,
-          !isSheet && targetLabelId && targetQueueId
-            ? {
-                queueItemId: targetQueueId,
-                labelId: targetLabelId,
-                rotationDeg: nextRotation,
-                fitMode: nextFitMode,
-                thermalPreset: nextThermalPreset,
-                marginMm: nextMarginMm,
-                presetId: targetPreset.id,
-                geometryFingerprint
-              }
-            : null
-        );
+        commitProcessedCanvasRender({ sheetSignature: singleSheetSignature });
         return true;
       };
 
@@ -2974,14 +3111,15 @@ function App() {
       return true;
     },
     [
-      publishCanvasBlob,
+      commitProcessedCanvasRender,
       composeSheetDetectionsToCanvas,
+      resolveAutoPackSheetSlots,
       resolveCropSpecForDetection
     ]
   );
 
   const handleRotate = (angle = 90) => {
-    if (!processedImage || (!activeCropRef.current && !activeLabelIdRef.current)) {
+    if (!hasProcessedOutput || (!activeCropRef.current && !activeLabelIdRef.current)) {
       return;
     }
     const nextRotation = normalizeRotationDeg(rotationDegRef.current + angle);
@@ -3011,7 +3149,7 @@ function App() {
     if (activeDetection?.id) {
       updateLabelState(activeDetection.id, { rotationDeg: 0 });
     }
-    if (activeCropRef.current || (processedImage && activeLabelIdRef.current)) {
+    if (activeCropRef.current || (hasProcessedOutput && activeLabelIdRef.current)) {
       rotationDegRef.current = 0;
       setRotationDeg(0);
       rerenderActiveCrop(0);
@@ -3036,7 +3174,7 @@ function App() {
       thermalPreset: thermalPresetRef.current,
       marginMm: marginMmRef.current
     });
-    if (processedImage && (activeCropRef.current || activeLabelIdRef.current)) {
+    if (hasProcessedOutput && (activeCropRef.current || activeLabelIdRef.current)) {
       rerenderActiveCrop(
         rotationDegRef.current,
         nextMode,
@@ -3062,7 +3200,7 @@ function App() {
       thermalPreset: nextPreset,
       marginMm: marginMmRef.current
     });
-    if (processedImage && (activeCropRef.current || activeLabelIdRef.current)) {
+    if (hasProcessedOutput && (activeCropRef.current || activeLabelIdRef.current)) {
       rerenderActiveCrop(
         rotationDegRef.current,
         fitModeRef.current,
@@ -3086,7 +3224,7 @@ function App() {
       thermalPreset: thermalPresetRef.current,
       marginMm: nextMargin
     });
-    if (processedImage && (activeCropRef.current || activeLabelIdRef.current)) {
+    if (hasProcessedOutput && (activeCropRef.current || activeLabelIdRef.current)) {
       rerenderActiveCrop(
         rotationDegRef.current,
         fitModeRef.current,
@@ -3133,7 +3271,7 @@ function App() {
       setSheetPlacement('single');
     }
 
-    if (activeCropRef.current || (processedImage && activeLabelIdRef.current)) {
+    if (activeCropRef.current || (hasProcessedOutput && activeLabelIdRef.current)) {
       rerenderActiveCrop(
         rotationDegRef.current,
         fitModeRef.current,
@@ -3166,7 +3304,7 @@ function App() {
     setSheetPlacement('single');
     selectedSlotRef.current = clamped;
     setSelectedSlot(clamped);
-    if (activeCropRef.current || (processedImage && activeLabelIdRef.current)) {
+    if (activeCropRef.current || (hasProcessedOutput && activeLabelIdRef.current)) {
       rerenderActiveCrop(
         rotationDegRef.current,
         fitModeRef.current,
@@ -3190,7 +3328,7 @@ function App() {
     }
     sheetPlacementRef.current = 'auto';
     setSheetPlacement('auto');
-    if (activeCropRef.current || (processedImage && activeLabelIdRef.current)) {
+    if (activeCropRef.current || (hasProcessedOutput && activeLabelIdRef.current)) {
       rerenderActiveCrop(
         rotationDegRef.current,
         fitModeRef.current,
@@ -3210,7 +3348,7 @@ function App() {
     showCutGuidesRef.current = next;
     setShowCutGuides(next);
     if (
-      (activeCropRef.current || (processedImage && activeLabelIdRef.current)) &&
+      (activeCropRef.current || (hasProcessedOutput && activeLabelIdRef.current)) &&
       isSheetPreset(getPresetById(presetIdRef.current))
     ) {
       rerenderActiveCrop(
@@ -3254,7 +3392,7 @@ function App() {
     setAllDetections(reordered);
     setDetectionIndex(nextIdx);
     if (
-      (activeCropRef.current || (processedImage && activeLabelIdRef.current)) &&
+      (activeCropRef.current || (hasProcessedOutput && activeLabelIdRef.current)) &&
       isSheetPreset(getPresetById(presetIdRef.current)) &&
       sheetPlacementRef.current === 'auto'
     ) {
@@ -3323,27 +3461,63 @@ function App() {
   }, [releaseAllPrintPins]);
 
   const handlePrint = async () => {
-    if (status !== 'success' || !processedImage || isPreparingPrintRef.current) {
+    if (
+      status !== 'success' ||
+      !hasProcessedOutput ||
+      isPreparingPrintRef.current
+    ) {
       return;
     }
 
     const currentPreset = getPresetById(presetIdRef.current);
-    const printUrl = processedImage;
+    const runId = activeRunIdRef.current;
+    const renderVersion = processedRenderVersionRef.current;
+    const isStale = () =>
+      !isMountedRef.current ||
+      activeRunIdRef.current !== runId ||
+      processedRenderVersionRef.current !== renderVersion;
+
     isPreparingPrintRef.current = true;
     setPrintNotice(null);
     setBatchPrintImages(null);
     batchPrintImageRefs.current = [];
-    pinPrintUrl(printUrl);
+    let printUrl = null;
 
     try {
-      const ready = await waitForImageReady(printImageRef.current);
-      if (
-        !ready ||
-        !isMountedRef.current ||
-        processedImageUrlRef.current !== printUrl
-      ) {
+      const exported = await ensureActivePngExport({
+        runId,
+        version: renderVersion
+      });
+      if (!exported || isStale()) {
+        if (!isStale()) {
+          const msg =
+            'Could not prepare the label for printing. Check Print Setup or download the 4×6 PNG instead.';
+          setPrintNotice(msg);
+          announce(msg);
+        }
+        return;
+      }
+
+      printUrl = exported.url;
+      pinPrintUrl(printUrl);
+
+      const printImg = printImageRef.current;
+      if (!printImg) {
         releasePrintUrl(printUrl);
-        if (isMountedRef.current && processedImageUrlRef.current === printUrl) {
+        const msg =
+          'Could not prepare the label for printing. Check Print Setup or download the 4×6 PNG instead.';
+        setPrintNotice(msg);
+        announce(msg);
+        return;
+      }
+      if (printImg.src !== printUrl) {
+        printImg.src = printUrl;
+      }
+
+      const ready = await waitForImageReady(printImg);
+      if (!ready || isStale()) {
+        releasePrintUrl(printUrl);
+        if (!isStale()) {
           const msg =
             'Could not prepare the label for printing. Check Print Setup or download the 4×6 PNG instead.';
           setPrintNotice(msg);
@@ -3371,7 +3545,9 @@ function App() {
         document.title = savedDocumentTitleRef.current;
         savedDocumentTitleRef.current = null;
       }
-      releasePrintUrl(printUrl);
+      if (printUrl) {
+        releasePrintUrl(printUrl);
+      }
       const msg =
         'Your browser blocked or cancelled the print dialog. Allow popups/printing for this site, open Print Setup, or download the 4×6 PNG.';
       setPrintNotice(msg);
@@ -3558,19 +3734,33 @@ function App() {
     }
   };
 
-  const handleDownloadSingle = () => {
+  const handleDownloadSingle = async () => {
     if (
       status !== 'success' ||
-      !processedImage ||
+      !hasProcessedOutput ||
       isPdfExporting ||
       isBatchExporting
+    ) {
+      return;
+    }
+    const runId = activeRunIdRef.current;
+    const renderVersion = processedRenderVersionRef.current;
+    const exported = await ensureActivePngExport({
+      runId,
+      version: renderVersion
+    });
+    if (
+      !exported ||
+      !isMountedRef.current ||
+      activeRunIdRef.current !== runId ||
+      processedRenderVersionRef.current !== renderVersion
     ) {
       return;
     }
     const currentPreset = getPresetById(presetIdRef.current);
     const filename = buildPresetExportFilename(currentPreset, Date.now());
     const link = document.createElement('a');
-    link.href = processedImage;
+    link.href = exported.url;
     link.download = filename;
     link.click();
     if (activeCand?.id) {
@@ -3636,44 +3826,27 @@ function App() {
   const handleDownloadSinglePdf = async () => {
     if (
       status !== 'success' ||
-      !processedImage ||
+      !hasProcessedOutput ||
+      !processedCanvasRef.current ||
       isPdfExporting ||
       isBatchExporting
     ) {
       return;
     }
-    const currentPreset = getPresetById(presetIdRef.current);
-    const isSheet = isSheetPreset(currentPreset);
-    const queueItemId = activeCand?.queueItemId || activeQueueIdRef.current;
-    const bucket = queueItemId
-      ? queueResourcesRef.current.get(queueItemId)
-      : null;
-    const cachedEntry =
-      !isSheet && activeCand?.id
-        ? bucket?.croppedCache.get(activeCand.id) || null
-        : null;
-    const pdfSource = resolveSinglePdfExportSource({
-      cachedEntry,
-      processedCanvas: processedCanvasRef.current,
-      isSheet,
-      settings: {
-        rotationDeg: rotationDegRef.current,
-        fitMode: fitModeRef.current,
-        thermalPreset: thermalPresetRef.current,
-        marginMm: marginMmRef.current,
-        presetId: currentPreset.id,
-        geometryFingerprint: buildCropGeometryFingerprint(activeCand)
-      }
-    });
-    if (!pdfSource) {
-      return;
-    }
     const runId = activeRunIdRef.current;
+    const renderVersion = processedRenderVersionRef.current;
     const isStale = () =>
-      activeRunIdRef.current !== runId || !isMountedRef.current;
+      activeRunIdRef.current !== runId ||
+      processedRenderVersionRef.current !== renderVersion ||
+      !isMountedRef.current;
     setIsPdfExporting(true);
     try {
-      const pdfBytes = await create4x6PdfFromSources([pdfSource]);
+      const exported = await ensureActivePngExport({
+        runId,
+        version: renderVersion
+      });
+      if (!exported || isStale()) return;
+      const pdfBytes = await create4x6PdfFromSources([exported.blob]);
       if (isStale()) return;
       const filename = buildLabelPdfFilename(
         sourceFileName,
@@ -4056,6 +4229,7 @@ function App() {
         }
         resultsAccumulator.current = nextDetections;
         allDetectionsRef.current = nextDetections;
+        activeSheetSignatureRef.current = null;
         setAllDetections(nextDetections);
         invalidateCachedCrop(queueItemId, existing.id);
         applyCrop(updated, idx, null, queueItemId);
@@ -4733,7 +4907,7 @@ function App() {
                     className="fit-mode-btn"
                     aria-pressed={fitMode === FIT_MODES.FIT}
                     onClick={() => handleFitModeChange(FIT_MODES.FIT)}
-                    disabled={!processedImage}
+                    disabled={!hasProcessedOutput}
                   >
                     Fit Ratio
                   </button>
@@ -4742,7 +4916,7 @@ function App() {
                     className="fit-mode-btn"
                     aria-pressed={fitMode === FIT_MODES.FILL}
                     onClick={() => handleFitModeChange(FIT_MODES.FILL)}
-                    disabled={!processedImage}
+                    disabled={!hasProcessedOutput}
                   >
                     {activePreset.id === '4x6'
                       ? 'Fill 4×6'
@@ -4822,14 +4996,16 @@ function App() {
 
             <div className="stage-sheet-rig">
               <div
+                ref={stageFrameRef}
                 className="label-sheet-frame"
                 data-preset={activePreset.id}
                 data-preset-group={activePreset.group}
               >
-                {processedImage ? (
-                  <img
-                    src={processedImage}
-                    alt={`Cropped ${activePreset.printTitle}`}
+                {hasProcessedOutput ? (
+                  <canvas
+                    ref={previewCanvasRef}
+                    role="img"
+                    aria-label={`Cropped ${activePreset.printTitle}`}
                     className="cropped-label-img"
                   />
                 ) : (
@@ -4875,7 +5051,7 @@ function App() {
                 <button
                   type="button"
                   className="kraft-btn"
-                  disabled={status !== 'success' || !processedImage}
+                  disabled={status !== 'success' || !hasProcessedOutput}
                   onClick={handleDownloadSingle}
                 >
                   <Download size={14} aria-hidden="true" />
@@ -4901,7 +5077,7 @@ function App() {
                       className="fit-mode-btn"
                       aria-pressed={thermalPreset === opt.id}
                       onClick={() => handleThermalPresetChange(opt.id)}
-                      disabled={!processedImage}
+                      disabled={!hasProcessedOutput}
                     >
                       {opt.label}
                     </button>
@@ -4923,7 +5099,7 @@ function App() {
                       className="fit-mode-btn"
                       aria-pressed={marginMm === mm}
                       onClick={() => handleMarginChange(mm)}
-                      disabled={!processedImage}
+                      disabled={!hasProcessedOutput}
                     >
                       {mm} mm
                     </button>
@@ -4944,7 +5120,7 @@ function App() {
                       className="fit-mode-btn"
                       aria-pressed={fitMode === FIT_MODES.FIT}
                       onClick={() => handleFitModeChange(FIT_MODES.FIT)}
-                      disabled={!processedImage}
+                      disabled={!hasProcessedOutput}
                     >
                       Fit Ratio
                     </button>
@@ -4953,7 +5129,7 @@ function App() {
                       className="fit-mode-btn"
                       aria-pressed={fitMode === FIT_MODES.FILL}
                       onClick={() => handleFitModeChange(FIT_MODES.FILL)}
-                      disabled={!processedImage}
+                      disabled={!hasProcessedOutput}
                     >
                       Fill 4×6
                     </button>
@@ -4972,7 +5148,7 @@ function App() {
                   type="button"
                   className="kraft-btn"
                   onClick={() => handleRotate(90)}
-                  disabled={!processedImage}
+                  disabled={!hasProcessedOutput}
                 >
                   <RotateCw size={14} />
                   <span>Rotate 90°</span>
@@ -4981,7 +5157,7 @@ function App() {
                   type="button"
                   className="kraft-btn"
                   onClick={() => handleRotate(180)}
-                  disabled={!processedImage}
+                  disabled={!hasProcessedOutput}
                 >
                   <FlipVertical size={14} />
                   <span>Flip 180°</span>
@@ -4990,7 +5166,7 @@ function App() {
                   type="button"
                   className="kraft-btn"
                   onClick={handleResetRotation}
-                  disabled={!processedImage}
+                  disabled={!hasProcessedOutput}
                 >
                   <RotateCcw size={14} />
                   <span>Reset</span>
@@ -5006,7 +5182,7 @@ function App() {
                         className="kraft-btn-primary"
                         disabled={
                           status !== 'success' ||
-                          !processedImage ||
+                          !hasProcessedOutput ||
                           isExportBusy
                         }
                         onClick={handleDownloadAllPdf}
@@ -5023,7 +5199,7 @@ function App() {
                         className="kraft-btn"
                         disabled={
                           status !== 'success' ||
-                          !processedImage ||
+                          !hasProcessedOutput ||
                           isExportBusy
                         }
                         onClick={handleDownloadSinglePdf}
@@ -5036,7 +5212,7 @@ function App() {
                         className="kraft-btn"
                         disabled={
                           status !== 'success' ||
-                          !processedImage ||
+                          !hasProcessedOutput ||
                           isExportBusy
                         }
                         onClick={handleDownloadSingle}
@@ -5049,7 +5225,7 @@ function App() {
                         className="kraft-btn"
                         disabled={
                           status !== 'success' ||
-                          !processedImage ||
+                          !hasProcessedOutput ||
                           isExportBusy
                         }
                         onClick={handleDownloadAll}
@@ -5063,7 +5239,7 @@ function App() {
                         onClick={handlePrintAll}
                         disabled={
                           status !== 'success' ||
-                          !processedImage ||
+                          !hasProcessedOutput ||
                           isExportBusy
                         }
                       >
@@ -5084,7 +5260,7 @@ function App() {
                         onClick={handlePrint}
                         disabled={
                           status !== 'success' ||
-                          !processedImage ||
+                          !hasProcessedOutput ||
                           isExportBusy
                         }
                       >
@@ -5100,7 +5276,7 @@ function App() {
                         onClick={handlePrint}
                         disabled={
                           status !== 'success' ||
-                          !processedImage ||
+                          !hasProcessedOutput ||
                           isExportBusy
                         }
                       >
@@ -5116,7 +5292,7 @@ function App() {
                         className="kraft-btn"
                         disabled={
                           status !== 'success' ||
-                          !processedImage ||
+                          !hasProcessedOutput ||
                           isExportBusy
                         }
                         onClick={handleDownloadSingle}
@@ -5129,7 +5305,7 @@ function App() {
                         className="kraft-btn-primary"
                         disabled={
                           status !== 'success' ||
-                          !processedImage ||
+                          !hasProcessedOutput ||
                           isExportBusy
                         }
                         onClick={handleDownloadSinglePdf}
@@ -5193,7 +5369,7 @@ function App() {
         )}
       </div>
 
-      {status === 'success' && (batchPrintImages?.length > 0 || processedImage) && (
+      {status === 'success' && (batchPrintImages?.length > 0 || hasProcessedOutput) && (
         <div className="print-sheet" aria-hidden="true">
           {batchPrintImages?.length > 0 ? (
             batchPrintImages.map((entry, idx) => (
@@ -5211,7 +5387,6 @@ function App() {
           ) : (
             <img
               ref={printImageRef}
-              src={processedImage}
               alt={`Cropped ${activePreset.printTitle}`}
               className="print-sheet-img"
             />

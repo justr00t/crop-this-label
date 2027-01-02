@@ -457,7 +457,7 @@ test('canvasToBlob returns the encoded Blob directly and canvasToObjectUrl wraps
   }
 });
 
-test('App.jsx enforces geometry fingerprinting, manual-crop invalidation, early return, lazy hydration, and Blob single-PDF export', () => {
+test('App.jsx enforces geometry fingerprinting, manual-crop invalidation, lazy hydration, and lazy single-encode PDF export', () => {
   const appSource = fs.readFileSync(path.join(repoRoot, 'src/App.jsx'), 'utf8');
 
   // Batch PDF/print cache helpers pass geometryFingerprint
@@ -472,27 +472,11 @@ test('App.jsx enforces geometry fingerprinting, manual-crop invalidation, early 
   assert.match(offscreenBlock, /geometryFingerprint/);
   assert.match(blobUrlBlock, /geometryFingerprint/);
 
-  // Early return in applyCrop after updating originalImage
-  const applyCropStart = appSource.indexOf('const applyCrop = useCallback(');
-  const syncActiveStart = appSource.indexOf('const syncActiveViewForItem = useCallback(');
-  assert.ok(applyCropStart > 0 && syncActiveStart > applyCropStart);
-  const applyCropBlock = appSource.slice(applyCropStart, syncActiveStart);
-
-  const thumbUpdatePos = applyCropBlock.indexOf('const existingThumb =');
-  const cacheMatchPos = applyCropBlock.indexOf('getMatchingCroppedCacheEntry(bucket.croppedCache');
-  assert.ok(
-    thumbUpdatePos > 0 && cacheMatchPos > thumbUpdatePos,
-    'originalImage must be updated before checking bucket.croppedCache in applyCrop'
-  );
-  assert.match(
-    applyCropBlock,
-    /activeCropRef\.current\s*=\s*null;\s*releaseProcessedImageUrl\(cached\.url\);\s*setProcessedImage\(cached\.url\);\s*setErrorMessage\(null\);\s*setStatus\('success'\);\s*return;/
-  );
-
-  // Manual crop invalidation
+  // Manual crop invalidates both croppedCache and sheet composition signature
   const manualCropStart = appSource.indexOf('const handleApplyManualCrop = useCallback(');
   assert.ok(manualCropStart > 0);
   const manualCropBlock = appSource.slice(manualCropStart, manualCropStart + 4000);
+  assert.match(manualCropBlock, /activeSheetSignatureRef\.current\s*=\s*null;/);
   assert.match(
     manualCropBlock,
     /invalidateCachedCrop\(queueItemId,\s*existing\.id\);\s*applyCrop\(updated,\s*idx,\s*null,\s*queueItemId\);/
@@ -507,20 +491,22 @@ test('App.jsx enforces geometry fingerprinting, manual-crop invalidation, early 
   assert.match(rerenderBlock, /processedImageSeqRef\.current\s*!==\s*seq/);
   assert.match(rerenderBlock, /activeQueueIdRef\.current\s*!==\s*targetQueueId/);
   assert.match(rerenderBlock, /activeLabelIdRef\.current\s*!==\s*targetLabelId/);
+  assert.match(rerenderBlock, /commitProcessedCanvasRender\(/);
 
-  // Setting handlers do not bail out solely on !activeCropRef.current
+  // Setting handlers use hasProcessedOutput and do not bail out solely on !activeCropRef.current
   const pinPrintStart = appSource.indexOf('const pinPrintUrl = useCallback(');
   assert.ok(pinPrintStart > rotateStart);
   const handlersBlock = appSource.slice(rotateStart, pinPrintStart);
-  assert.doesNotMatch(handlersBlock, /if\s*\(\s*!processedImage\s*\|\|\s*!activeCropRef\.current\s*\)/);
-  assert.doesNotMatch(handlersBlock, /if\s*\(\s*processedImage\s*&&\s*activeCropRef\.current\s*\)/);
+  assert.doesNotMatch(handlersBlock, /\bprocessedImage\b/);
+  assert.doesNotMatch(handlersBlock, /if\s*\(\s*!hasProcessedOutput\s*\|\|\s*!activeCropRef\.current\s*\)/);
+  assert.doesNotMatch(handlersBlock, /if\s*\(\s*hasProcessedOutput\s*&&\s*activeCropRef\.current\s*\)/);
   assert.doesNotMatch(handlersBlock, /if\s*\(\s*activeCropRef\.current\s*\)/);
 
-  // Single-PDF export resolves cached Blob via resolveSinglePdfExportSource
+  // Single-PDF export shares lazy single-encode PNG blob from active canvas
   const singlePdfStart = appSource.indexOf('const handleDownloadSinglePdf = async () =>');
   const allPdfStart = appSource.indexOf('const handleDownloadAllPdf = async () =>');
   assert.ok(singlePdfStart > 0 && allPdfStart > singlePdfStart);
   const singlePdfBlock = appSource.slice(singlePdfStart, allPdfStart);
-  assert.match(singlePdfBlock, /resolveSinglePdfExportSource\(/);
-  assert.match(singlePdfBlock, /create4x6PdfFromSources\(\[pdfSource\]\)/);
+  assert.match(singlePdfBlock, /ensureActivePngExport\(/);
+  assert.match(singlePdfBlock, /create4x6PdfFromSources\(\[exported\.blob\]\)/);
 });
