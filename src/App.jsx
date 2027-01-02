@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, lazy, Suspense } from 'react';
 import {
   Upload,
   Crop,
@@ -18,13 +18,9 @@ import {
   SlidersHorizontal,
   FileText
 } from 'lucide-react';
-import * as pdfjsLib from 'pdfjs-dist/build/pdf.mjs';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import modelUrl from './assets/label-model.onnx';
 import { BrandLogo } from './components/BrandLogo';
 import { FileDropzone } from './components/FileDropzone';
-import { ManualCropModal } from './components/ManualCropModal';
-import { PrinterGuideDrawer } from './components/PrinterGuideDrawer';
 import { GlobalDropOverlay } from './components/GlobalDropOverlay';
 import { IntakeNotice } from './components/IntakeNotice';
 import { IntakeQueueStrip } from './components/IntakeQueueStrip';
@@ -120,10 +116,39 @@ import {
   detectBrowserFamily,
   buildGitHubIssueUrl
 } from './utils/errorRecovery';
-import { generateSampleCarrierSheetFile } from './utils/sampleCarrierSheet';
 import './App.css';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+let pdfjsPromise = null;
+
+function loadPdfJs() {
+  if (!pdfjsPromise) {
+    pdfjsPromise = Promise.all([
+      import('pdfjs-dist/build/pdf.mjs'),
+      import('pdfjs-dist/build/pdf.worker.min.mjs?url')
+    ])
+      .then(([pdfjsLib, workerModule]) => {
+        pdfjsLib.GlobalWorkerOptions.workerSrc = workerModule.default;
+        return pdfjsLib;
+      })
+      .catch((err) => {
+        pdfjsPromise = null;
+        throw err;
+      });
+  }
+  return pdfjsPromise;
+}
+
+const ManualCropModal = lazy(() =>
+  import('./components/ManualCropModal').then((module) => ({
+    default: module.ManualCropModal
+  }))
+);
+
+const PrinterGuideDrawer = lazy(() =>
+  import('./components/PrinterGuideDrawer').then((module) => ({
+    default: module.PrinterGuideDrawer
+  }))
+);
 
 const DEFAULT_DOCUMENT_TITLE = 'Crop This Label — 4×6 Thermal & Sheet Label Cropper';
 
@@ -2004,6 +2029,9 @@ function App() {
       const arrayBuffer = await item.file.arrayBuffer();
       if (activeRunIdRef.current !== runId) throw createAbortError();
 
+      const pdfjsLib = await loadPdfJs();
+      if (activeRunIdRef.current !== runId) throw createAbortError();
+
       const pdf = await pdfjsLib.getDocument({
         data: arrayBuffer,
         isEvalSupported: false
@@ -2451,6 +2479,9 @@ function App() {
     setIsGeneratingSample(true);
     setIntakeNotice(null);
     try {
+      const { generateSampleCarrierSheetFile } = await import(
+        './utils/sampleCarrierSheet'
+      );
       const sampleFile = await generateSampleCarrierSheetFile();
       if (!isMountedRef.current || statusRef.current !== 'ready') {
         return;
@@ -2471,6 +2502,41 @@ function App() {
       }
     }
   }, [isGeneratingSample, processFile, announce]);
+
+  useEffect(() => {
+    if (status !== 'ready') return undefined;
+
+    let idleId = null;
+    let timeoutId = null;
+
+    const prefetchPdfJs = () => {
+      loadPdfJs().catch(() => {
+        // Swallow idle prefetch errors; processPdf will retry on demand.
+      });
+    };
+
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.requestIdleCallback === 'function'
+    ) {
+      idleId = window.requestIdleCallback(prefetchPdfJs, { timeout: 2500 });
+    } else if (typeof window !== 'undefined') {
+      timeoutId = window.setTimeout(prefetchPdfJs, 1200);
+    }
+
+    return () => {
+      if (
+        idleId !== null &&
+        typeof window !== 'undefined' &&
+        typeof window.cancelIdleCallback === 'function'
+      ) {
+        window.cancelIdleCallback(idleId);
+      }
+      if (timeoutId !== null && typeof window !== 'undefined') {
+        window.clearTimeout(timeoutId);
+      }
+    };
+  }, [status]);
 
   useEffect(() => {
     if (
@@ -4889,20 +4955,24 @@ function App() {
         />
 
         {cropModalOpen && (
-          <ManualCropModal
-            pageTotal={Math.max(1, sourcePageCount)}
-            initialPageIndex={
-              status === 'success' && activeCand ? activeCand.pageIndex ?? 0 : 0
-            }
-            initialDetection={status === 'success' ? activeCand : null}
-            loadPage={loadModalPage}
-            onCancel={closeManualCropModal}
-            onApply={handleApplyManualCrop}
-          />
+          <Suspense fallback={null}>
+            <ManualCropModal
+              pageTotal={Math.max(1, sourcePageCount)}
+              initialPageIndex={
+                status === 'success' && activeCand ? activeCand.pageIndex ?? 0 : 0
+              }
+              initialDetection={status === 'success' ? activeCand : null}
+              loadPage={loadModalPage}
+              onCancel={closeManualCropModal}
+              onApply={handleApplyManualCrop}
+            />
+          </Suspense>
         )}
 
         {printerGuideOpen && (
-          <PrinterGuideDrawer onClose={closePrinterGuide} />
+          <Suspense fallback={null}>
+            <PrinterGuideDrawer onClose={closePrinterGuide} />
+          </Suspense>
         )}
       </div>
 
