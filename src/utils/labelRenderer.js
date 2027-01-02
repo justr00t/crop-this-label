@@ -14,6 +14,7 @@ export const THERMAL_PRESETS = {
 };
 
 export const MARGIN_OPTIONS_MM = [0, 2, 4];
+export const MIN_QUIET_ZONE_MM = 2;
 
 const IS_LITTLE_ENDIAN = (() => {
   const buffer = new ArrayBuffer(4);
@@ -227,13 +228,15 @@ export function applyThermalEnhancement(
 
 /**
  * Computes draw dimensions and rotation for rendering a cropped region [sx, sy, sw, sh]
- * onto a canonical portrait 4x6 canvas (default 1200x1800) with optional quiet-zone margin padding.
+ * onto a canonical portrait 4x6 canvas (default 1200x1800) with enforced quiet-zone padding.
  *
  * Wide detections (sw > sh) are automatically oriented 90° clockwise to portrait before
  * applying any user rotationDeg.
  * - 'fit' (default): uniform contain scaling preserving exact source aspect ratio with
- *   centered white margins so barcodes never stretch.
- * - 'fill': edge-to-edge scaling filling the printable area inside the margin.
+ *   at least MIN_QUIET_ZONE_MM (2 mm / 24 px at 300 DPI) of white quiet-zone padding,
+ *   honoring larger user-selected margins.
+ * - 'fill': uniform aspect-preserving contain scaling inside the minimum 2 mm quiet-zone
+ *   floor so label size is maximized without distorting barcodes or clipping quiet zones.
  */
 export function computeLabelDrawLayout({
   sw,
@@ -249,12 +252,16 @@ export function computeLabelDrawLayout({
   const safeTargetW = Math.max(1, Number.isFinite(targetWidth) ? targetWidth : LABEL_TARGET_WIDTH);
   const safeTargetH = Math.max(1, Number.isFinite(targetHeight) ? targetHeight : LABEL_TARGET_HEIGHT);
 
-  const marginPx = Math.min(
-    marginMmToPixels(marginMm),
-    Math.floor(Math.min(safeTargetW, safeTargetH) / 4)
-  );
-  const printableW = Math.max(1, safeTargetW - marginPx * 2);
-  const printableH = Math.max(1, safeTargetH - marginPx * 2);
+  const maxMarginPx = Math.floor(Math.min(safeTargetW, safeTargetH) / 4);
+  const minQuietZonePx = marginMmToPixels(MIN_QUIET_ZONE_MM);
+  const requestedMarginPx = marginMmToPixels(marginMm);
+  const effectiveMarginPx =
+    fitMode === FIT_MODES.FILL
+      ? Math.min(minQuietZonePx, maxMarginPx)
+      : Math.min(Math.max(requestedMarginPx, minQuietZonePx), maxMarginPx);
+
+  const printableW = Math.max(1, safeTargetW - effectiveMarginPx * 2);
+  const printableH = Math.max(1, safeTargetH - effectiveMarginPx * 2);
 
   const baseRotation = safeSw > safeSh ? 90 : 0;
   const totalRotation = normalizeRotationDeg(baseRotation + rotationDeg);
@@ -263,24 +270,17 @@ export function computeLabelDrawLayout({
   const orientedWidth = isQuarterTurn ? safeSh : safeSw;
   const orientedHeight = isQuarterTurn ? safeSw : safeSh;
 
-  let drawW;
-  let drawH;
-  let scale;
-
-  if (fitMode === FIT_MODES.FILL) {
-    drawW = isQuarterTurn ? printableH : printableW;
-    drawH = isQuarterTurn ? printableW : printableH;
-    scale = Math.min(printableW / orientedWidth, printableH / orientedHeight);
-  } else {
-    scale = Math.min(printableW / orientedWidth, printableH / orientedHeight);
-    drawW = safeSw * scale;
-    drawH = safeSh * scale;
-  }
+  const scale = Math.min(printableW / orientedWidth, printableH / orientedHeight);
+  const scaleX = scale;
+  const scaleY = scale;
+  const drawW = safeSw * scaleX;
+  const drawH = safeSh * scaleY;
 
   return {
     canvasWidth: safeTargetW,
     canvasHeight: safeTargetH,
-    marginPx,
+    marginPx: effectiveMarginPx,
+    effectiveMarginPx,
     printableWidth: printableW,
     printableHeight: printableH,
     baseRotation,
@@ -288,7 +288,9 @@ export function computeLabelDrawLayout({
     isQuarterTurn,
     drawW,
     drawH,
-    scale
+    scale,
+    scaleX,
+    scaleY
   };
 }
 

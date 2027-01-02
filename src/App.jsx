@@ -3207,7 +3207,7 @@ function App() {
     announce(
       nextMode === FIT_MODES.FIT
         ? `Fit Ratio enabled. Aspect ratio locked for ${currentPreset.fullName} printing.`
-        : `Fill ${currentPreset.shortLabel} enabled. Label scaled edge to edge.`
+        : `Fill ${currentPreset.shortLabel} enabled. Label scaled uniformly with aspect ratio locked and safe quiet-zone margin.`
     );
   };
 
