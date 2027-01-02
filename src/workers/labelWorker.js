@@ -1,4 +1,5 @@
 import * as ort from 'onnxruntime-web/wasm';
+import { createInferenceQueue } from './inferenceQueue.js';
 import {
   configureOrtWasmEnv,
   createSessionWithSimdFallback,
@@ -21,7 +22,6 @@ configureOrtWasmEnv(ort.env.wasm, { wasmPaths: WASM_PATHS });
 const TARGET_SIZE = 640;
 let session = null;
 let sessionPromise = null;
-let inferQueue = Promise.resolve();
 
 async function initSession(input, options = {}) {
   if (session) return session;
@@ -91,10 +91,87 @@ async function initSession(input, options = {}) {
   return sessionPromise;
 }
 
+const inferenceQueue = createInferenceQueue({
+  async executeJob(job, { isCancelled, yieldToEventLoop }) {
+    let tensor = null;
+    try {
+      if (isCancelled(job.runId)) {
+        return;
+      }
+
+      if (!session && job.modelBuffer) {
+        await initSession(job.modelBuffer);
+      } else if (sessionPromise) {
+        await sessionPromise;
+      }
+
+      if (isCancelled(job.runId)) {
+        return;
+      }
+
+      if (!session) throw new Error('AI session not initialized.');
+
+      const [tensorData] = preprocess(job.imageData, job.width, job.height);
+      job.imageData = null;
+      tensor = new ort.Tensor('float32', tensorData, [
+        1,
+        3,
+        TARGET_SIZE,
+        TARGET_SIZE
+      ]);
+
+      const results = await session.run({ images: tensor });
+
+      await yieldToEventLoop();
+
+      if (isCancelled(job.runId)) {
+        return;
+      }
+
+      const output = results[Object.keys(results)[0]].data;
+
+      const outWidth = job.sourceWidth || job.width;
+      const outHeight = job.sourceHeight || job.height;
+      const boxXRatio = outWidth / TARGET_SIZE;
+      const boxYRatio = outHeight / TARGET_SIZE;
+
+      const candidates = getTopDetections(
+        output,
+        boxXRatio,
+        boxYRatio,
+        outWidth,
+        outHeight
+      );
+
+      self.postMessage({
+        type: 'success',
+        requestId: job.requestId,
+        payload: { candidates, pageIndex: job.pageIndex }
+      });
+    } catch (error) {
+      if (isCancelled(job.runId)) {
+        return;
+      }
+      self.postMessage({
+        type: 'error',
+        requestId: job.requestId,
+        message: error?.message || 'Detection Error',
+        pageIndex: job.pageIndex
+      });
+    } finally {
+      if (tensor) {
+        tensor.dispose();
+      }
+    }
+  }
+});
+
 self.onmessage = function (e) {
   const {
     type,
     requestId,
+    runId,
+    minValidRunId,
     imageData,
     width,
     height,
@@ -105,6 +182,11 @@ self.onmessage = function (e) {
     pageIndex,
     disableSimd
   } = e.data;
+
+  if (type === 'cancel') {
+    inferenceQueue.cancel(minValidRunId);
+    return;
+  }
 
   if (type === 'init') {
     initSession({
@@ -126,57 +208,17 @@ self.onmessage = function (e) {
     return;
   }
 
-  const runInference = async () => {
-    try {
-      if (!session && modelBuffer) {
-        await initSession(modelBuffer);
-      } else if (sessionPromise) {
-        await sessionPromise;
-      }
-
-      if (!session) throw new Error('AI session not initialized.');
-
-      const [tensorData] = preprocess(imageData, width, height);
-      const tensor = new ort.Tensor('float32', tensorData, [
-        1,
-        3,
-        TARGET_SIZE,
-        TARGET_SIZE
-      ]);
-
-      const results = await session.run({ images: tensor });
-      const output = results[Object.keys(results)[0]].data;
-
-      const outWidth = sourceWidth || width;
-      const outHeight = sourceHeight || height;
-      const boxXRatio = outWidth / TARGET_SIZE;
-      const boxYRatio = outHeight / TARGET_SIZE;
-
-      const candidates = getTopDetections(
-        output,
-        boxXRatio,
-        boxYRatio,
-        outWidth,
-        outHeight
-      );
-      tensor.dispose();
-
-      self.postMessage({
-        type: 'success',
-        requestId,
-        payload: { candidates, pageIndex }
-      });
-    } catch (error) {
-      self.postMessage({
-        type: 'error',
-        requestId,
-        message: error?.message || 'Detection Error',
-        pageIndex
-      });
-    }
-  };
-
-  inferQueue = inferQueue.then(runInference, runInference);
+  inferenceQueue.enqueue({
+    requestId,
+    runId,
+    imageData,
+    width,
+    height,
+    sourceWidth,
+    sourceHeight,
+    modelBuffer,
+    pageIndex
+  });
 };
 
 function preprocess(data, width, height) {

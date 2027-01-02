@@ -477,6 +477,12 @@ function App() {
   }, [releaseResourceBucket]);
 
   const rejectPendingWorkerRequests = useCallback(() => {
+    if (workerRef.current && !workerInitFailedRef.current) {
+      workerRef.current.postMessage({
+        type: 'cancel',
+        minValidRunId: activeRunIdRef.current
+      });
+    }
     for (const pending of pendingWorkerRequestsRef.current.values()) {
       pending.reject(createAbortError());
     }
@@ -667,6 +673,9 @@ function App() {
     };
 
     worker.onerror = () => {
+      if (workerRef.current === worker) {
+        workerInitFailedRef.current = true;
+      }
       const crashError = new Error(
         'Label detection worker encountered an error.'
       );
@@ -1737,11 +1746,18 @@ function App() {
     rejectPendingWorkerRequests();
     clearWorkingState();
     setSourceFileName('Waiting for file');
+    if (workerRef.current && !workerInitFailedRef.current) {
+      markUserReset();
+      setStatus('ready');
+      announce('Scanning cancelled. Ready for a new shipping label file.');
+      return;
+    }
     announce('Scanning cancelled. Reloading label detector.');
     startModelInitialization({ force: true, focusOnReady: true });
   }, [
     rejectPendingWorkerRequests,
     clearWorkingState,
+    markUserReset,
     announce,
     startModelInitialization
   ]);
@@ -1796,6 +1812,7 @@ function App() {
           {
             type: 'infer',
             requestId,
+            runId,
             imageData: imageData.data,
             width: imageData.width,
             height: imageData.height,
