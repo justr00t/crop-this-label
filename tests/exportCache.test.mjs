@@ -508,5 +508,8 @@ test('App.jsx enforces geometry fingerprinting, manual-crop invalidation, lazy h
   assert.ok(singlePdfStart > 0 && allPdfStart > singlePdfStart);
   const singlePdfBlock = appSource.slice(singlePdfStart, allPdfStart);
   assert.match(singlePdfBlock, /ensureActivePngExport\(/);
-  assert.match(singlePdfBlock, /create4x6PdfFromSources\(\[exported\.blob\]\)/);
+  assert.match(
+    singlePdfBlock,
+    /createPdfFromSources\(\[exported\.blob\],\s*\{\s*widthPt:\s*currentPreset\.widthPt,\s*heightPt:\s*currentPreset\.heightPt\s*\}\)/
+  );
 });

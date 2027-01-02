@@ -293,11 +293,28 @@ export function computeLabelDrawLayout({
 }
 
 /**
- * Computes the clamped integer bounding box of the rotated drawn label content on the canvas.
- * Floors the origin and ceils the opposite edge so anti-aliased edge pixels are never clipped.
+ * Computes the clamped integer bounding box of rotated drawn label content within
+ * the provided clip bounds. Floors the origin and ceils the opposite edge so
+ * anti-aliased edge pixels are never clipped.
  */
-function computeDrawnContentRect(layout) {
-  const { drawW, drawH, totalRotation, canvasWidth, canvasHeight } = layout;
+export function computeDrawnContentRect({
+  drawW,
+  drawH,
+  totalRotation = 0,
+  centerX,
+  centerY,
+  boundsX = 0,
+  boundsY = 0,
+  boundsWidth,
+  boundsHeight,
+  canvasWidth,
+  canvasHeight
+}) {
+  const safeBoundsW = Number.isFinite(boundsWidth) ? boundsWidth : canvasWidth || 0;
+  const safeBoundsH = Number.isFinite(boundsHeight) ? boundsHeight : canvasHeight || 0;
+  const cx = Number.isFinite(centerX) ? centerX : boundsX + safeBoundsW / 2;
+  const cy = Number.isFinite(centerY) ? centerY : boundsY + safeBoundsH / 2;
+
   let bboxW;
   let bboxH;
   if (totalRotation % 180 === 0) {
@@ -314,15 +331,18 @@ function computeDrawnContentRect(layout) {
     bboxH = drawW * absSin + drawH * absCos;
   }
 
-  const cx = canvasWidth / 2;
-  const cy = canvasHeight / 2;
   const halfW = bboxW / 2;
   const halfH = bboxH / 2;
 
-  const x0 = Math.max(0, Math.min(canvasWidth, Math.floor(cx - halfW)));
-  const y0 = Math.max(0, Math.min(canvasHeight, Math.floor(cy - halfH)));
-  const x1 = Math.max(0, Math.min(canvasWidth, Math.ceil(cx + halfW)));
-  const y1 = Math.max(0, Math.min(canvasHeight, Math.ceil(cy + halfH)));
+  const minX = Math.max(0, Math.floor(boundsX));
+  const minY = Math.max(0, Math.floor(boundsY));
+  const maxX = Math.max(minX, Math.ceil(boundsX + safeBoundsW));
+  const maxY = Math.max(minY, Math.ceil(boundsY + safeBoundsH));
+
+  const x0 = Math.max(minX, Math.min(maxX, Math.floor(cx - halfW)));
+  const y0 = Math.max(minY, Math.min(maxY, Math.floor(cy - halfH)));
+  const x1 = Math.max(minX, Math.min(maxX, Math.ceil(cx + halfW)));
+  const y1 = Math.max(minY, Math.min(maxY, Math.ceil(cy + halfH)));
 
   return {
     x: x0,
@@ -330,6 +350,36 @@ function computeDrawnContentRect(layout) {
     width: Math.max(0, x1 - x0),
     height: Math.max(0, y1 - y0)
   };
+}
+
+/**
+ * Applies thermal enhancement strictly within the rotated drawn label bounds
+ * clamped to the provided region, leaving surrounding pixels (such as cut guides) untouched.
+ */
+export function applyThermalEnhancementToRegion(
+  ctx,
+  thermalPreset = THERMAL_PRESETS.ORIGINAL,
+  region
+) {
+  if (
+    !ctx ||
+    !region ||
+    thermalPreset === THERMAL_PRESETS.ORIGINAL ||
+    typeof ctx.getImageData !== 'function' ||
+    typeof ctx.putImageData !== 'function'
+  ) {
+    return null;
+  }
+
+  const rect = computeDrawnContentRect(region);
+  if (rect.width <= 0 || rect.height <= 0) {
+    return null;
+  }
+
+  const imageData = ctx.getImageData(rect.x, rect.y, rect.width, rect.height);
+  applyThermalEnhancement(imageData, thermalPreset);
+  ctx.putImageData(imageData, rect.x, rect.y);
+  return rect;
 }
 
 /**
@@ -387,23 +437,7 @@ export function renderCroppedLabelToCanvas(
   );
   ctx.restore();
 
-  if (
-    thermalPreset !== THERMAL_PRESETS.ORIGINAL &&
-    typeof ctx.getImageData === 'function' &&
-    typeof ctx.putImageData === 'function'
-  ) {
-    const rect = computeDrawnContentRect(layout);
-    if (rect.width > 0 && rect.height > 0) {
-      const imageData = ctx.getImageData(
-        rect.x,
-        rect.y,
-        rect.width,
-        rect.height
-      );
-      applyThermalEnhancement(imageData, thermalPreset);
-      ctx.putImageData(imageData, rect.x, rect.y);
-    }
-  }
+  applyThermalEnhancementToRegion(ctx, thermalPreset, layout);
 
   return layout;
 }
