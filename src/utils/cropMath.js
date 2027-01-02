@@ -1,14 +1,121 @@
+import { isSheetPreset } from './labelPresets.js';
+import { computeSheetSlotRects } from './sheetImposition.js';
+
 export const MIN_CROP_SIZE = 64;
 export const ASPECT_PORTRAIT = 4 / 6;
 export const ASPECT_LANDSCAPE = 6 / 4;
+export const ORIENTATION_DEADBAND = 0.05;
 
 /**
- * Returns the target width/height aspect ratio for the given orientation.
- * @param {'portrait' | 'landscape'} orientation
+ * Computes the portrait base width/height aspect ratio for an active label preset.
+ * Thermal presets use their pixel dimensions; sheet presets use their slot safe area.
+ * Falls back to 4/6 (ASPECT_PORTRAIT) when no valid preset is provided.
+ *
+ * @param {object | null | undefined} preset
  * @returns {number}
  */
-export function getTargetAspect(orientation = 'portrait') {
-  return orientation === 'landscape' ? ASPECT_LANDSCAPE : ASPECT_PORTRAIT;
+export function getPresetBaseAspect(preset) {
+  if (!preset) return ASPECT_PORTRAIT;
+
+  if (isSheetPreset(preset)) {
+    const slots = computeSheetSlotRects(preset);
+    const slot = slots[0];
+    if (slot && slot.safeW > 0 && slot.safeH > 0) {
+      return Math.min(slot.safeW, slot.safeH) / Math.max(slot.safeW, slot.safeH);
+    }
+    return ASPECT_PORTRAIT;
+  }
+
+  const w = Number(preset.widthPx);
+  const h = Number(preset.heightPx);
+  if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+    return Math.min(w, h) / Math.max(w, h);
+  }
+
+  return ASPECT_PORTRAIT;
+}
+
+/**
+ * Computes dynamic modal copy and orientation-chip labels for the active preset.
+ *
+ * @param {object | null | undefined} preset
+ */
+export function getPresetCropLabels(preset) {
+  const shortLabel = preset?.shortLabel || '4×6';
+  const baseAspect = getPresetBaseAspect(preset);
+  const isSquare = Math.abs(baseAspect - 1) < 1e-3;
+  const dimMatch = /^(\d+(?:\.\d+)?)×(\d+(?:\.\d+)?)$/.exec(shortLabel);
+
+  const portraitChip = dimMatch ? `${dimMatch[1]}:${dimMatch[2]}` : 'Portrait';
+  const landscapeChip = dimMatch ? `${dimMatch[2]}:${dimMatch[1]}` : 'Landscape';
+  const portraitAria = dimMatch
+    ? `${dimMatch[1]} by ${dimMatch[2]} portrait`
+    : `${shortLabel} portrait`;
+  const landscapeAria = dimMatch
+    ? `${dimMatch[2]} by ${dimMatch[1]} landscape`
+    : `${shortLabel} landscape`;
+  const swapTitle = dimMatch
+    ? `Swap ${portraitChip} portrait / ${landscapeChip} landscape`
+    : `Swap ${shortLabel} portrait / landscape`;
+
+  return {
+    shortLabel,
+    title: `ADJUST ${shortLabel.toUpperCase()} CROP`,
+    lockButton: `Lock ${shortLabel} Ratio`,
+    isSquare,
+    portraitChip,
+    landscapeChip,
+    portraitAria,
+    landscapeAria,
+    swapTitle
+  };
+}
+
+/**
+ * Determines crop orientation ('portrait' | 'landscape') from a box [x, y, w, h]
+ * with a near-square deadband so 1px jitter near 1:1 preserves fallbackOrientation.
+ *
+ * @param {number[] | null | undefined} box
+ * @param {'portrait' | 'landscape'} [fallbackOrientation='portrait']
+ * @param {number} [deadband=ORIENTATION_DEADBAND]
+ * @returns {'portrait' | 'landscape'}
+ */
+export function detectCropOrientation(
+  box,
+  fallbackOrientation = 'portrait',
+  deadband = ORIENTATION_DEADBAND
+) {
+  if (!Array.isArray(box) || box.length < 4) {
+    return fallbackOrientation;
+  }
+  const w = Number(box[2]);
+  const h = Number(box[3]);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+    return fallbackOrientation;
+  }
+  const maxDim = Math.max(w, h);
+  if (Math.abs(w - h) / maxDim <= deadband) {
+    return fallbackOrientation;
+  }
+  return w > h ? 'landscape' : 'portrait';
+}
+
+/**
+ * Returns the target width/height aspect ratio for the given orientation
+ * and portrait base aspect ratio (defaulting to 4/6).
+ * @param {'portrait' | 'landscape'} [orientation='portrait']
+ * @param {number} [baseAspect=ASPECT_PORTRAIT]
+ * @returns {number}
+ */
+export function getTargetAspect(
+  orientation = 'portrait',
+  baseAspect = ASPECT_PORTRAIT
+) {
+  const safeBase =
+    Number.isFinite(baseAspect) && baseAspect > 0
+      ? baseAspect
+      : ASPECT_PORTRAIT;
+  return orientation === 'landscape' ? 1 / safeBase : safeBase;
 }
 
 /**
@@ -31,17 +138,43 @@ export function clampCropBox(box, pageWidth, pageHeight, minSize = MIN_CROP_SIZE
 }
 
 /**
- * Creates a centered 4x6 (or 6x4) crop box on the given page dimensions.
+ * Rounds a crop box [x, y, w, h] to integer pixels and clamps dimensions/origin
+ * so x >= 0, y >= 0, x + w <= pageWidth, and y + h <= pageHeight strictly hold.
+ */
+export function roundAndClampCropBox(
+  box,
+  pageWidth,
+  pageHeight,
+  minSize = MIN_CROP_SIZE
+) {
+  const pw = Math.max(1, Math.floor(pageWidth));
+  const ph = Math.max(1, Math.floor(pageHeight));
+  const minW = Math.min(Math.round(minSize), pw);
+  const minH = Math.min(Math.round(minSize), ph);
+
+  let [x, y, w, h] = box;
+  w = Math.max(minW, Math.min(pw, Math.round(w)));
+  h = Math.max(minH, Math.min(ph, Math.round(h)));
+  x = Math.max(0, Math.min(pw - w, Math.round(x)));
+  y = Math.max(0, Math.min(ph - h, Math.round(y)));
+
+  return [x, y, w, h];
+}
+
+/**
+ * Creates a centered crop box on the given page dimensions using the target
+ * orientation and portrait base aspect ratio (defaulting to 4/6).
  */
 export function createCenteredCropBox(
   pageWidth,
   pageHeight,
   orientation = 'portrait',
-  coverage = 0.72
+  coverage = 0.72,
+  baseAspect = ASPECT_PORTRAIT
 ) {
   const pw = Math.max(1, pageWidth);
   const ph = Math.max(1, pageHeight);
-  const aspect = getTargetAspect(orientation);
+  const aspect = getTargetAspect(orientation, baseAspect);
 
   let w = pw * coverage;
   let h = w / aspect;

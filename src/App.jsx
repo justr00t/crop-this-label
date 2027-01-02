@@ -5370,6 +5370,7 @@ function App() {
         {cropModalOpen && (
           <Suspense fallback={null}>
             <ManualCropModal
+              activePreset={activePreset}
               pageTotal={Math.max(1, sourcePageCount)}
               initialPageIndex={
                 status === 'success' && activeCand ? activeCand.pageIndex ?? 0 : 0
