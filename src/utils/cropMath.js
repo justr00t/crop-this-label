@@ -1,10 +1,10 @@
 import { isSheetPreset } from './labelPresets.js';
+import { AUTO_ORIENT_DEADBAND_RATIO } from './labelRenderer.js';
 import { computeSheetSlotRects } from './sheetImposition.js';
 
 export const MIN_CROP_SIZE = 64;
 export const ASPECT_PORTRAIT = 4 / 6;
 export const ASPECT_LANDSCAPE = 6 / 4;
-export const ORIENTATION_DEADBAND = 0.05;
 
 /**
  * Computes the portrait base width/height aspect ratio for an active label preset.
@@ -77,13 +77,13 @@ export function getPresetCropLabels(preset) {
  *
  * @param {number[] | null | undefined} box
  * @param {'portrait' | 'landscape'} [fallbackOrientation='portrait']
- * @param {number} [deadband=ORIENTATION_DEADBAND]
+ * @param {number} [deadbandRatio=AUTO_ORIENT_DEADBAND_RATIO]
  * @returns {'portrait' | 'landscape'}
  */
 export function detectCropOrientation(
   box,
   fallbackOrientation = 'portrait',
-  deadband = ORIENTATION_DEADBAND
+  deadbandRatio = AUTO_ORIENT_DEADBAND_RATIO
 ) {
   if (!Array.isArray(box) || box.length < 4) {
     return fallbackOrientation;
@@ -93,8 +93,12 @@ export function detectCropOrientation(
   if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
     return fallbackOrientation;
   }
-  const maxDim = Math.max(w, h);
-  if (Math.abs(w - h) / maxDim <= deadband) {
+  const safeDeadband =
+    Number.isFinite(deadbandRatio) && deadbandRatio >= 1
+      ? deadbandRatio
+      : AUTO_ORIENT_DEADBAND_RATIO;
+  const aspectRatio = Math.max(w, h) / Math.min(w, h);
+  if (aspectRatio <= safeDeadband) {
     return fallbackOrientation;
   }
   return w > h ? 'landscape' : 'portrait';

@@ -8,7 +8,6 @@ import {
   MIN_CROP_SIZE,
   ASPECT_PORTRAIT,
   ASPECT_LANDSCAPE,
-  ORIENTATION_DEADBAND,
   getPresetBaseAspect,
   getPresetCropLabels,
   detectCropOrientation,
@@ -26,6 +25,7 @@ import {
   getPresetById,
   isSheetPreset
 } from '../src/utils/labelPresets.js';
+import { AUTO_ORIENT_DEADBAND_RATIO } from '../src/utils/labelRenderer.js';
 import { computeSheetSlotRects } from '../src/utils/sheetImposition.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -263,11 +263,14 @@ test('preset-aware getTargetAspect, createCenteredCropBox, resizeCropBox, and sn
 });
 
 test('detectCropOrientation applies near-square deadband to prevent 1px jitter flips', () => {
-  assert.equal(ORIENTATION_DEADBAND, 0.05);
+  assert.equal(AUTO_ORIENT_DEADBAND_RATIO, 1.08);
   assert.equal(detectCropOrientation([675, 1050, 1200, 1200], 'portrait'), 'portrait');
   assert.equal(detectCropOrientation([675, 1050, 1201, 1200], 'portrait'), 'portrait');
   assert.equal(detectCropOrientation([675, 1050, 1200, 1201], 'landscape'), 'landscape');
   assert.equal(detectCropOrientation([675, 1050, 1250, 1200], 'portrait'), 'portrait');
+  assert.equal(detectCropOrientation([675, 1050, 1080, 1000], 'portrait'), 'portrait');
+  assert.equal(detectCropOrientation([675, 1050, 1081, 1000], 'portrait'), 'landscape');
+  assert.equal(detectCropOrientation([675, 1050, 1001, 1000], 'portrait', 0.5), 'portrait');
 
   // Clearly rectangular boxes still switch orientation cleanly
   assert.equal(detectCropOrientation([100, 100, 600, 400], 'portrait'), 'landscape');
