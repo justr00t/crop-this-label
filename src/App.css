@@ -1973,13 +1973,19 @@ footer.app-footer {
     width: 4in;
     height: 6in;
     min-height: 0;
-    background: transparent;
-    background-color: transparent;
+    color-scheme: light;
+    background: var(--label-paper);
+    background-color: var(--label-paper);
+    color: var(--label-ink);
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
     overflow: hidden;
   }
 
   .workbench-page,
   .printer-guide-backdrop,
+  .crop-modal-backdrop,
+  .global-drop-overlay,
   .export-toast,
   section.seo-guide,
   footer.app-footer {
@@ -2001,7 +2007,7 @@ footer.app-footer {
     height: 6in;
     margin: 0;
     padding: 0;
-    background: transparent;
+    background: var(--label-paper);
     border: 0;
     box-shadow: none;
     break-inside: avoid;
@@ -2023,7 +2029,7 @@ footer.app-footer {
     height: 6in;
     margin: 0;
     padding: 0;
-    background: transparent;
+    background: var(--label-paper);
     border: 0;
     box-shadow: none;
     break-inside: avoid;
@@ -2044,9 +2050,12 @@ footer.app-footer {
     max-width: 100%;
     max-height: 100%;
     object-fit: contain;
+    image-rendering: crisp-edges;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
     border: 0;
     border-radius: 0;
     box-shadow: none;
-    background: transparent;
+    background: var(--label-paper);
   }
 }
