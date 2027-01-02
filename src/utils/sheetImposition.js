@@ -4,7 +4,8 @@ import {
   applyThermalEnhancementToRegion,
   marginMmToPixels,
   normalizeRotationDeg,
-  renderCroppedLabelToCanvas
+  renderCroppedLabelToCanvas,
+  resolveAutoOrientation
 } from './labelRenderer.js';
 import {
   MAX_PRESET_CANVAS_EDGE,
@@ -100,25 +101,22 @@ export function computeCutLines(preset) {
  * Computes aspect-preserving draw dimensions and rotation for placing a cropped label
  * inside a target sheet slot.
  *
- * Rotation is applied to the portrait-normalized label before slot imposition:
- * - Wide detections (sw > sh) are normalized 90° to portrait first.
- * - User rotationDeg is applied next.
- * - For landscape 2-up half-sheet slots, an additional 90° slot orientation places
- *   a standard portrait shipping label horizontally across the half-sheet.
+ * Orientation is resolved directly against the slot's safe bounding box using
+ * `resolveAutoOrientation` (skipping rotation inside the aspect-ratio deadband)
+ * before applying any user `rotationDeg`.
  */
 export function computeSlotLabelPlacement(
   { sw, sh, rotationDeg = 0 },
-  slotRect,
-  { slotOrientation = 'portrait' } = {}
+  slotRect
 ) {
   const safeSw = Math.max(1, Number.isFinite(sw) ? sw : 1);
   const safeSh = Math.max(1, Number.isFinite(sh) ? sh : 1);
   const safeBoxW = Math.max(1, Number.isFinite(slotRect?.safeW) ? slotRect.safeW : 1);
   const safeBoxH = Math.max(1, Number.isFinite(slotRect?.safeH) ? slotRect.safeH : 1);
 
-  const baseRotation = safeSw > safeSh ? 90 : 0;
+  const baseRotation = resolveAutoOrientation(safeSw, safeSh, safeBoxW, safeBoxH);
   const labelRotation = normalizeRotationDeg(baseRotation + rotationDeg);
-  const slotRotation = slotOrientation === 'landscape' ? 90 : 0;
+  const slotRotation = 0;
   const totalRotation = normalizeRotationDeg(labelRotation + slotRotation);
   const isQuarterTurn = totalRotation % 180 !== 0;
 

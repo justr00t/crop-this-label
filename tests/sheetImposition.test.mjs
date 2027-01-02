@@ -240,6 +240,59 @@ test('computeSlotLabelPlacement preserves exact aspect ratio and applies rotatio
   assert.ok(fourUpPlacement.drawH <= q1.safeH + 1e-6);
 });
 
+test('computeSlotLabelPlacement avoids 180° flips on landscape 2-up slots and skips rotation for near-square crops', () => {
+  // Near-square 1001x1000 jitter in letter-4up portrait slot stays at 0°
+  const letter4up = getPresetById('letter-4up');
+  const [letterQ1] = computeSheetSlotRects(letter4up);
+  const nearSquare4up = computeSlotLabelPlacement(
+    { sw: 1001, sh: 1000, rotationDeg: 0 },
+    letterQ1,
+    { slotOrientation: letter4up.slotOrientation }
+  );
+  assert.equal(nearSquare4up.baseRotation, 0);
+  assert.equal(nearSquare4up.slotRotation, 0);
+  assert.equal(nearSquare4up.totalRotation, 0);
+
+  // Landscape 1800x1200 and near-square 1001x1000 crops in letter-2up and a4-2up stay at 0°
+  for (const presetId of ['letter-2up', 'a4-2up']) {
+    const preset = getPresetById(presetId);
+    const [topSlot] = computeSheetSlotRects(preset);
+
+    const landscapePlacement = computeSlotLabelPlacement(
+      { sw: 1800, sh: 1200, rotationDeg: 0 },
+      topSlot,
+      { slotOrientation: preset.slotOrientation }
+    );
+    assert.equal(landscapePlacement.baseRotation, 0, `${presetId} landscape baseRotation`);
+    assert.equal(landscapePlacement.slotRotation, 0, `${presetId} landscape slotRotation`);
+    assert.equal(landscapePlacement.totalRotation, 0, `${presetId} landscape totalRotation`);
+    assert.equal(landscapePlacement.isQuarterTurn, false);
+    assert.ok(landscapePlacement.drawW <= topSlot.safeW + 1e-6);
+    assert.ok(landscapePlacement.drawH <= topSlot.safeH + 1e-6);
+
+    const nearSquarePlacement = computeSlotLabelPlacement(
+      { sw: 1001, sh: 1000, rotationDeg: 0 },
+      topSlot,
+      { slotOrientation: preset.slotOrientation }
+    );
+    assert.equal(nearSquarePlacement.baseRotation, 0, `${presetId} near-square baseRotation`);
+    assert.equal(nearSquarePlacement.slotRotation, 0, `${presetId} near-square slotRotation`);
+    assert.equal(nearSquarePlacement.totalRotation, 0, `${presetId} near-square totalRotation`);
+    assert.ok(nearSquarePlacement.drawW <= topSlot.safeW + 1e-6);
+    assert.ok(nearSquarePlacement.drawH <= topSlot.safeH + 1e-6);
+
+    // Portrait 1200x1800 still rotates 90° to fit horizontally across the 2-up slot
+    const portraitPlacement = computeSlotLabelPlacement(
+      { sw: 1200, sh: 1800, rotationDeg: 0 },
+      topSlot,
+      { slotOrientation: preset.slotOrientation }
+    );
+    assert.equal(portraitPlacement.baseRotation, 90, `${presetId} portrait baseRotation`);
+    assert.equal(portraitPlacement.slotRotation, 0, `${presetId} portrait slotRotation`);
+    assert.equal(portraitPlacement.totalRotation, 90, `${presetId} portrait totalRotation`);
+  }
+});
+
 test('packDetectionsIntoSheets chunks multi-label batches cleanly for 2-up and 4-up', () => {
   const labels = [{ id: 'a' }, { id: 'b' }, { id: 'c' }, { id: 'd' }, { id: 'e' }];
 
