@@ -6,16 +6,19 @@ import { fileURLToPath } from 'node:url';
 import { PDFDocument } from 'pdf-lib';
 
 import {
-  TARGET_SIZE,
-  MAX_DETECTIONS,
-  preprocess,
+  DEFAULT_MAX_DETECTIONS as MAX_DETECTIONS,
   getTopDetections
-} from '../src/workers/detectionPostprocess.js';
+} from '../src/utils/detectionPostProcess.js';
+import {
+  TARGET_SIZE,
+  preprocess
+} from '../src/workers/detectionPreprocess.js';
 import {
   FIT_MODES,
   MARGIN_OPTIONS_MM,
   computeLabelDrawLayout,
-  renderCroppedLabelToCanvas
+  renderCroppedLabelToCanvas,
+  resolveAutoOrientation
 } from '../src/utils/labelRenderer.js';
 import {
   LABEL_PRESETS,
@@ -403,14 +406,24 @@ for (const fixture of CARRIER_LAYOUT_FIXTURES) {
           targetHeight: preset.heightPx
         });
 
+        const expectedRotation =
+          presetId === '4x6'
+            ? fixture.expectedAutoRotationDeg
+            : resolveAutoOrientation(
+                sw,
+                sh,
+                layout.printableWidth,
+                layout.printableHeight
+              );
+
         assert.equal(
           layout.baseRotation,
-          fixture.expectedAutoRotationDeg,
+          expectedRotation,
           `${fixture.id} (${presetId}): unexpected auto-orientation baseRotation`
         );
         assert.equal(
           layout.totalRotation,
-          fixture.expectedAutoRotationDeg,
+          expectedRotation,
           `${fixture.id} (${presetId}): unexpected auto-orientation totalRotation`
         );
         assert.ok(
@@ -467,10 +480,15 @@ for (const fixture of CARRIER_LAYOUT_FIXTURES) {
       for (const slot of slots) {
         const placement = computeSlotLabelPlacement(
           { sw, sh, rotationDeg: 0 },
-          slot,
-          { slotOrientation: preset.slotOrientation }
+          slot
         );
-        assert.equal(placement.baseRotation, fixture.expectedAutoRotationDeg);
+        const expectedSlotRotation = resolveAutoOrientation(
+          sw,
+          sh,
+          slot.safeW,
+          slot.safeH
+        );
+        assert.equal(placement.baseRotation, expectedSlotRotation);
         assert.ok(Math.abs(placement.drawW / placement.drawH - sw / sh) < 1e-6);
 
         const slotSafeRect = [slot.safeX, slot.safeY, slot.safeW, slot.safeH];
@@ -581,13 +599,14 @@ test('create4x6PdfFromSources exports valid 288 x 432 pt MediaBox and CropBox pa
   }
 });
 
-test('labelWorker.js imports extracted detectionPostprocess module and preserves worker contracts', () => {
+test('labelWorker.js imports extracted preprocess/post-process modules and preserves worker contracts', () => {
   const workerSource = fs.readFileSync(
     path.join(repoRoot, 'src/workers/labelWorker.js'),
     'utf8'
   );
 
-  assert.match(workerSource, /from '\.\/detectionPostprocess\.js'/);
+  assert.match(workerSource, /from '\.\.\/utils\/detectionPostProcess\.js'/);
+  assert.match(workerSource, /from '\.\/detectionPreprocess\.js'/);
   assert.match(workerSource, /createSessionWithSimdFallback/);
   assert.match(workerSource, /type === 'init'/);
   assert.match(workerSource, /type === 'cancel'/);

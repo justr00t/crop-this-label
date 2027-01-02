@@ -1,4 +1,5 @@
-import { NUM_ANCHORS, TARGET_SIZE } from '../../src/workers/detectionPostprocess.js';
+import { DEFAULT_NUM_ANCHORS as NUM_ANCHORS } from '../../src/utils/detectionPostProcess.js';
+import { TARGET_SIZE } from '../../src/workers/detectionPreprocess.js';
 
 /**
  * Builds a deterministic raw YOLO [5 x 8400] Float32Array output tensor from

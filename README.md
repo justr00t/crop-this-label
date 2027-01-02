@@ -16,7 +16,7 @@ All PDF rasterization and YOLOv8 object detection run locally in your browser vi
   - Click **Load Sample Carrier Sheet** in the ready state to generate a synthetic `8.5" × 11"` carrier sheet in your browser and test local ONNX detection and 4×6 cropping without uploading a private label.
 - **Highlighted Source Sheet & Multi-Candidate Selector**:
   - Displays a thumbnail of the `8.5" × 11"` source carrier sheet with an SVG bounding-box overlay showing the active detection region.
-  - Switch between up to 3 detected label regions per document sorted by YOLOv8 confidence score.
+  - Switch between up to 8 detected label regions per page sorted by YOLOv8 confidence score.
 - **Calibrated `4.00" × 6.00"` Thermal Output Stage (`Zone B`)**:
   - Automatically rotates landscape labels into portrait `1200 × 1800 px` (`300 DPI`) thermal orientation.
   - Tactile orientation controls (`90° CW`, `90° CCW`, `Flip 180°`, `Reset 0°`).

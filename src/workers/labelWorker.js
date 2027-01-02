@@ -1,9 +1,6 @@
 import * as ort from 'onnxruntime-web/wasm';
-import {
-  TARGET_SIZE,
-  preprocess,
-  getTopDetections
-} from './detectionPostprocess.js';
+import { getTopDetections } from '../utils/detectionPostProcess.js';
+import { TARGET_SIZE, preprocess } from './detectionPreprocess.js';
 import { createInferenceQueue } from './inferenceQueue.js';
 import {
   configureOrtWasmEnv,
