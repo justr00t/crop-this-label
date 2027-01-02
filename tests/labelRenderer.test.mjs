@@ -11,6 +11,7 @@ import {
   FIT_MODES,
   THERMAL_PRESETS,
   MARGIN_OPTIONS_MM,
+  MIN_QUIET_ZONE_MM,
   marginMmToPixels,
   applyThermalEnhancement,
   normalizeRotationDeg,
@@ -18,6 +19,7 @@ import {
   computeLabelDrawLayout,
   renderCroppedLabelToCanvas
 } from '../src/utils/labelRenderer.js';
+import { LABEL_PRESETS, PRESET_GROUPS } from '../src/utils/labelPresets.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -65,26 +67,33 @@ test('normalizeRotationDeg wraps positive, negative, and multi-turn angles into 
   assert.equal(normalizeRotationDeg(-90), 270);
 });
 
-test('computeLabelDrawLayout preserves exact 1:1 aspect ratio for square bounding boxes in Fit mode', () => {
+test('computeLabelDrawLayout preserves exact 1:1 aspect ratio and 2 mm quiet-zone floor for square bounding boxes in Fit mode', () => {
   const layout = computeLabelDrawLayout({ sw: 1000, sh: 1000, rotationDeg: 0, fitMode: FIT_MODES.FIT });
   assert.equal(layout.canvasWidth, LABEL_TARGET_WIDTH);
   assert.equal(layout.canvasHeight, LABEL_TARGET_HEIGHT);
   assert.equal(layout.totalRotation, 0);
-  assert.equal(layout.drawW, 1200);
-  assert.equal(layout.drawH, 1200);
+  assert.equal(layout.effectiveMarginPx, 24);
+  assert.equal(layout.marginPx, 24);
+  assert.equal(layout.drawW, 1152);
+  assert.equal(layout.drawH, 1152);
+  assert.equal(layout.scaleX, layout.scale);
+  assert.equal(layout.scaleY, layout.scale);
   assert.equal(layout.drawW / layout.drawH, 1);
 });
 
 test('computeLabelDrawLayout auto-rotates wide bounding boxes to portrait and preserves aspect ratio in Fit mode', () => {
-  // 1600x800 (2:1 wide) -> auto-rotated 90° to 800x1600 (1:2 tall) inside 1200x1800
-  // scale = min(1200/800, 1800/1600) = min(1.5, 1.125) = 1.125
+  // 1600x800 (2:1 wide) -> auto-rotated 90° to 800x1600 (1:2 tall) inside 1152x1752 printable area (24 px quiet zone)
+  // scale = min(1152/800, 1752/1600) = min(1.44, 1.095) = 1.095
   const layout = computeLabelDrawLayout({ sw: 1600, sh: 800, rotationDeg: 0, fitMode: FIT_MODES.FIT });
   assert.equal(layout.baseRotation, 90);
   assert.equal(layout.totalRotation, 90);
   assert.equal(layout.canvasWidth, 1200);
   assert.equal(layout.canvasHeight, 1800);
-  assert.equal(layout.drawW, 1800);
-  assert.equal(layout.drawH, 900);
+  assert.equal(layout.effectiveMarginPx, 24);
+  assert.equal(layout.drawW, 1752);
+  assert.equal(layout.drawH, 876);
+  assert.equal(layout.scaleX, layout.scale);
+  assert.equal(layout.scaleY, layout.scale);
   assert.equal(layout.drawW / layout.drawH, 1600 / 800);
 });
 
@@ -131,7 +140,7 @@ test('computeLabelDrawLayout skips rotation for near-square jitter on 4x6, wide 
   assert.equal(nearSquare4x6.totalRotation, 0);
   assert.equal(nearSquare4x6.isQuarterTurn, false);
 
-  // Wide 1600x800 crop on square 4x4 (1200x1200) target stays unrotated
+  // Wide 1600x800 crop on square 4x4 (1200x1200, 1152x1152 printable) target stays unrotated
   const wideOn4x4 = computeLabelDrawLayout({
     sw: 1600,
     sh: 800,
@@ -143,10 +152,11 @@ test('computeLabelDrawLayout skips rotation for near-square jitter on 4x6, wide 
   assert.equal(wideOn4x4.baseRotation, 0);
   assert.equal(wideOn4x4.totalRotation, 0);
   assert.equal(wideOn4x4.isQuarterTurn, false);
-  assert.equal(wideOn4x4.drawW, 1200);
-  assert.equal(wideOn4x4.drawH, 600);
+  assert.equal(wideOn4x4.effectiveMarginPx, 24);
+  assert.equal(wideOn4x4.drawW, 1152);
+  assert.equal(wideOn4x4.drawH, 576);
 
-  // Landscape 1800x1200 crop on landscape 1800x1200 target stays at 0° with full 1.0 scale
+  // Landscape 1800x1200 crop on landscape 1800x1200 (1752x1152 printable) target stays at 0°
   const landscapeOnLandscape = computeLabelDrawLayout({
     sw: 1800,
     sh: 1200,
@@ -158,20 +168,55 @@ test('computeLabelDrawLayout skips rotation for near-square jitter on 4x6, wide 
   assert.equal(landscapeOnLandscape.baseRotation, 0);
   assert.equal(landscapeOnLandscape.totalRotation, 0);
   assert.equal(landscapeOnLandscape.isQuarterTurn, false);
-  assert.equal(landscapeOnLandscape.scale, 1);
-  assert.equal(landscapeOnLandscape.drawW, 1800);
-  assert.equal(landscapeOnLandscape.drawH, 1200);
+  assert.equal(landscapeOnLandscape.effectiveMarginPx, 24);
+  assert.equal(landscapeOnLandscape.scale, 1152 / 1200);
+  assert.equal(landscapeOnLandscape.drawW, 1728);
+  assert.equal(landscapeOnLandscape.drawH, 1152);
 });
 
-test('computeLabelDrawLayout scales edge-to-edge in Fill 4x6 mode for both portrait and rotated crops', () => {
-  const squareFill = computeLabelDrawLayout({ sw: 1000, sh: 1000, rotationDeg: 0, fitMode: FIT_MODES.FILL });
-  assert.equal(squareFill.drawW, 1200);
-  assert.equal(squareFill.drawH, 1800);
+test('computeLabelDrawLayout enforces uniform 1.00x scaling and 24 px quiet-zone floor across carrier crops in Fit and Fill modes', () => {
+  const carrierScenarios = [
+    { name: '4x4 square on 4x6', sw: 1200, sh: 1200, targetWidth: 1200, targetHeight: 1800 },
+    { name: '4x6 standard on 4x4', sw: 1200, sh: 1800, targetWidth: 1200, targetHeight: 1200 },
+    { name: '4x6 standard on 4x6', sw: 1200, sh: 1800, targetWidth: 1200, targetHeight: 1800 },
+    { name: '4x6.75 DocTab on 4x6', sw: 1200, sh: 2025, targetWidth: 1200, targetHeight: 1800 },
+    { name: '8x4 waybill on 4x6', sw: 2400, sh: 1200, targetWidth: 1200, targetHeight: 1800 },
+    { name: '8.5x5.5 receipt on 4x6', sw: 2550, sh: 1650, targetWidth: 1200, targetHeight: 1800 }
+  ];
 
-  const wideFill = computeLabelDrawLayout({ sw: 1600, sh: 800, rotationDeg: 0, fitMode: FIT_MODES.FILL });
-  assert.equal(wideFill.totalRotation, 90);
-  assert.equal(wideFill.drawW, 1800);
-  assert.equal(wideFill.drawH, 1200);
+  for (const scenario of carrierScenarios) {
+    for (const fitMode of [FIT_MODES.FIT, FIT_MODES.FILL]) {
+      const layout = computeLabelDrawLayout({
+        sw: scenario.sw,
+        sh: scenario.sh,
+        rotationDeg: 0,
+        fitMode,
+        marginMm: 0,
+        targetWidth: scenario.targetWidth,
+        targetHeight: scenario.targetHeight
+      });
+
+      assert.equal(layout.scaleX, layout.scale, `${scenario.name} (${fitMode}): scaleX must equal scale`);
+      assert.equal(layout.scaleY, layout.scale, `${scenario.name} (${fitMode}): scaleY must equal scale`);
+      assert.equal(layout.scaleX, layout.scaleY, `${scenario.name} (${fitMode}): scaleX must equal scaleY`);
+      assert.ok(layout.effectiveMarginPx >= 24, `${scenario.name} (${fitMode}): effectiveMarginPx must be >= 24`);
+      assert.equal(layout.marginPx, layout.effectiveMarginPx);
+
+      const srcRatio = scenario.sw / scenario.sh;
+      const drawnRatio = layout.drawW / layout.drawH;
+      assert.ok(
+        Math.abs(drawnRatio / srcRatio - 1) < 1e-9,
+        `${scenario.name} (${fitMode}): aspect ratio distortion detected (${drawnRatio / srcRatio})`
+      );
+
+      const renderedW = layout.isQuarterTurn ? layout.drawH : layout.drawW;
+      const renderedH = layout.isQuarterTurn ? layout.drawW : layout.drawH;
+      const padX = (layout.canvasWidth - renderedW) / 2;
+      const padY = (layout.canvasHeight - renderedH) / 2;
+      assert.ok(padX >= 24 - 1e-9, `${scenario.name} (${fitMode}): horizontal padding ${padX} < 24 px`);
+      assert.ok(padY >= 24 - 1e-9, `${scenario.name} (${fitMode}): vertical padding ${padY} < 24 px`);
+    }
+  }
 });
 
 test('renderCroppedLabelToCanvas keeps 1200x1800 portrait canvas across rapid 4x90° rotations with zero drift', () => {
@@ -232,41 +277,121 @@ test('App.jsx and CSS implement FIT LOCKED header, Fit Ratio / Fill 4x6 toggle, 
   assert.match(appSource, /Fit Ratio/, 'App.jsx must render Fit Ratio toggle button');
   assert.match(appSource, /Fill 4×6/, 'App.jsx must render Fill 4×6 toggle button');
   assert.match(
+    appSource,
+    /scaled uniformly with aspect ratio locked and safe quiet-zone margin/,
+    'App.jsx live-region announcement must describe uniform aspect-locked Fill scaling'
+  );
+  assert.match(
     indexCss,
     /div\.label-sheet-frame\s*\{[^}]*align-items:\s*center;[^}]*justify-content:\s*center;/,
     'src/index.css must center content inside div.label-sheet-frame'
   );
 });
 
-test('marginMmToPixels converts 0, 2, and 4 mm at 300 DPI and computeLabelDrawLayout reserves quiet-zone margins', () => {
+test('marginMmToPixels converts 0, 2, and 4 mm at 300 DPI and computeLabelDrawLayout enforces quiet-zone floor', () => {
   assert.deepEqual(MARGIN_OPTIONS_MM, [0, 2, 4]);
+  assert.equal(MIN_QUIET_ZONE_MM, 2);
   assert.equal(marginMmToPixels(0), 0);
   assert.equal(marginMmToPixels(2), 24);
   assert.equal(marginMmToPixels(4), 47);
 
-  const fitWith2mm = computeLabelDrawLayout({
+  // marginMm: 0 still enforces the 2 mm (24 px) quiet-zone floor in Fit mode
+  const fitWith0mm = computeLabelDrawLayout({
     sw: 1200,
     sh: 1800,
     fitMode: FIT_MODES.FIT,
-    marginMm: 2
+    marginMm: 0
   });
-  assert.equal(fitWith2mm.canvasWidth, 1200);
-  assert.equal(fitWith2mm.canvasHeight, 1800);
-  assert.equal(fitWith2mm.marginPx, 24);
-  assert.equal(fitWith2mm.printableWidth, 1152);
-  assert.equal(fitWith2mm.printableHeight, 1752);
-  assert.ok(fitWith2mm.drawW <= 1152 && fitWith2mm.drawH <= 1752);
-  assert.ok(Math.abs(fitWith2mm.drawW / fitWith2mm.drawH - 1200 / 1800) < 1e-6);
+  assert.equal(fitWith0mm.effectiveMarginPx, 24);
+  assert.equal(fitWith0mm.marginPx, 24);
+  assert.equal(fitWith0mm.printableWidth, 1152);
+  assert.equal(fitWith0mm.printableHeight, 1752);
+  assert.equal(fitWith0mm.scaleX, fitWith0mm.scale);
+  assert.equal(fitWith0mm.scaleY, fitWith0mm.scale);
 
+  // Fit mode honors user-selected 4 mm (47 px) margin
+  const fitWith4mm = computeLabelDrawLayout({
+    sw: 1200,
+    sh: 1800,
+    fitMode: FIT_MODES.FIT,
+    marginMm: 4
+  });
+  assert.equal(fitWith4mm.effectiveMarginPx, 47);
+  assert.equal(fitWith4mm.marginPx, 47);
+  assert.equal(fitWith4mm.printableWidth, 1106);
+  assert.equal(fitWith4mm.printableHeight, 1706);
+  assert.ok(fitWith4mm.drawW <= 1106 && fitWith4mm.drawH <= 1706);
+  assert.ok(Math.abs(fitWith4mm.drawW / fitWith4mm.drawH - 1200 / 1800) < 1e-9);
+
+  // Fill mode applies the 2 mm (24 px) quiet-zone floor even when 4 mm is selected,
+  // maximizing uniform label size without stretching or clipping
   const fillWith4mm = computeLabelDrawLayout({
     sw: 1000,
     sh: 1000,
     fitMode: FIT_MODES.FILL,
     marginMm: 4
   });
-  assert.equal(fillWith4mm.marginPx, 47);
-  assert.equal(fillWith4mm.drawW, 1200 - 94);
-  assert.equal(fillWith4mm.drawH, 1800 - 94);
+  assert.equal(fillWith4mm.effectiveMarginPx, 24);
+  assert.equal(fillWith4mm.marginPx, 24);
+  assert.equal(fillWith4mm.printableWidth, 1152);
+  assert.equal(fillWith4mm.printableHeight, 1752);
+  assert.equal(fillWith4mm.drawW, 1152);
+  assert.equal(fillWith4mm.drawH, 1152);
+  assert.equal(fillWith4mm.scaleX, fillWith4mm.scale);
+  assert.equal(fillWith4mm.scaleY, fillWith4mm.scale);
+  assert.equal(fillWith4mm.drawW / fillWith4mm.drawH, 1);
+});
+
+test('renderCroppedLabelToCanvas keeps drawn content strictly inside the quiet-zone inset box across all thermal presets', () => {
+  const thermalPresets = LABEL_PRESETS.filter((p) => p.group === PRESET_GROUPS.THERMAL);
+  assert.ok(thermalPresets.length >= 4);
+
+  const fakeSource = { naturalWidth: 3000, naturalHeight: 3000 };
+  const crops = [
+    { source: fakeSource, sx: 0, sy: 0, sw: 1200, sh: 1200 },
+    { source: fakeSource, sx: 0, sy: 0, sw: 1200, sh: 1800 },
+    { source: fakeSource, sx: 0, sy: 0, sw: 1200, sh: 2025 },
+    { source: fakeSource, sx: 0, sy: 0, sw: 2400, sh: 1200 },
+    { source: fakeSource, sx: 0, sy: 0, sw: 2550, sh: 1650 }
+  ];
+
+  for (const preset of thermalPresets) {
+    for (const cropSpec of crops) {
+      for (const fitMode of [FIT_MODES.FIT, FIT_MODES.FILL]) {
+        const canvas = createMockCanvas();
+        const layout = renderCroppedLabelToCanvas(canvas, cropSpec, {
+          fitMode,
+          marginMm: 0,
+          targetWidth: preset.widthPx,
+          targetHeight: preset.heightPx
+        });
+
+        assert.equal(canvas.width, preset.widthPx);
+        assert.equal(canvas.height, preset.heightPx);
+        assert.ok(layout.effectiveMarginPx >= 24);
+        assert.equal(layout.scaleX, layout.scale);
+        assert.equal(layout.scaleY, layout.scale);
+
+        const drawOp = canvas.calls.find((c) => c.op === 'drawImage');
+        const [, , , sw, sh, dx, dy, dw, dh] = drawOp.args;
+        assert.ok(Math.abs(dw / dh - sw / sh) < 1e-9);
+        assert.ok(Math.abs(dx - -dw / 2) < 1e-9);
+        assert.ok(Math.abs(dy - -dh / 2) < 1e-9);
+
+        const renderedW = layout.isQuarterTurn ? dh : dw;
+        const renderedH = layout.isQuarterTurn ? dw : dh;
+        const left = canvas.width / 2 - renderedW / 2;
+        const right = canvas.width / 2 + renderedW / 2;
+        const top = canvas.height / 2 - renderedH / 2;
+        const bottom = canvas.height / 2 + renderedH / 2;
+
+        assert.ok(left >= layout.effectiveMarginPx - 1e-9, `${preset.id} (${fitMode}): left ${left} < inset`);
+        assert.ok(right <= canvas.width - layout.effectiveMarginPx + 1e-9, `${preset.id} (${fitMode}): right ${right} > inset`);
+        assert.ok(top >= layout.effectiveMarginPx - 1e-9, `${preset.id} (${fitMode}): top ${top} < inset`);
+        assert.ok(bottom <= canvas.height - layout.effectiveMarginPx + 1e-9, `${preset.id} (${fitMode}): bottom ${bottom} > inset`);
+      }
+    }
+  }
 });
 
 test('applyThermalEnhancement preserves Original, boosts Crisp Barcode contrast, and binarizes B&W Threshold', () => {
@@ -353,7 +478,7 @@ test('renderCroppedLabelToCanvas requests willReadFrequently and scopes getImage
   const fakeSource = { naturalWidth: 2000, naturalHeight: 2000 };
   const portraitCrop = { source: fakeSource, sx: 0, sy: 0, sw: 1200, sh: 1800 };
 
-  // 0 mm margin, Fill mode -> full 1200x1800 canvas
+  // 0 mm margin, Fill mode -> uniform contain inside 24 px quiet-zone floor: 1152x1728 centered at [24, 36]
   const canvas0 = createReadbackMockCanvas();
   renderCroppedLabelToCanvas(canvas0, portraitCrop, {
     fitMode: FIT_MODES.FILL,
@@ -365,14 +490,14 @@ test('renderCroppedLabelToCanvas requests willReadFrequently and scopes getImage
   ]);
   assert.deepEqual(
     canvas0.calls.find((c) => c.op === 'getImageData')?.args,
-    [0, 0, 1200, 1800]
+    [24, 36, 1152, 1728]
   );
   assert.deepEqual(
     canvas0.calls.find((c) => c.op === 'putImageData')?.args,
-    [0, 0, 1200, 1800]
+    [24, 36, 1152, 1728]
   );
 
-  // 2 mm margin (24 px), Fill mode -> [24, 24, 1152, 1752]
+  // 2 mm margin (24 px), Fill mode -> [24, 36, 1152, 1728]
   const canvas2 = createReadbackMockCanvas();
   renderCroppedLabelToCanvas(canvas2, portraitCrop, {
     fitMode: FIT_MODES.FILL,
@@ -381,14 +506,14 @@ test('renderCroppedLabelToCanvas requests willReadFrequently and scopes getImage
   });
   assert.deepEqual(
     canvas2.calls.find((c) => c.op === 'getImageData')?.args,
-    [24, 24, 1152, 1752]
+    [24, 36, 1152, 1728]
   );
   assert.deepEqual(
     canvas2.calls.find((c) => c.op === 'putImageData')?.args,
-    [24, 24, 1152, 1752]
+    [24, 36, 1152, 1728]
   );
 
-  // 4 mm margin (47 px), Fill mode -> [47, 47, 1106, 1706]
+  // 4 mm margin, Fill mode -> uses 24 px quiet-zone floor to maximize uniform size: [24, 36, 1152, 1728]
   const canvas4 = createReadbackMockCanvas();
   renderCroppedLabelToCanvas(canvas4, portraitCrop, {
     fitMode: FIT_MODES.FILL,
@@ -397,14 +522,14 @@ test('renderCroppedLabelToCanvas requests willReadFrequently and scopes getImage
   });
   assert.deepEqual(
     canvas4.calls.find((c) => c.op === 'getImageData')?.args,
-    [47, 47, 1106, 1706]
+    [24, 36, 1152, 1728]
   );
   assert.deepEqual(
     canvas4.calls.find((c) => c.op === 'putImageData')?.args,
-    [47, 47, 1106, 1706]
+    [24, 36, 1152, 1728]
   );
 
-  // Wide crop auto-rotated 90° in Fit mode with 0 mm margin -> letterboxed [150, 0, 900, 1800]
+  // Wide crop auto-rotated 90° in Fit mode with 0 mm margin -> 24 px quiet-zone floor: 876x1752 centered at [162, 24]
   const wideCrop = { source: fakeSource, sx: 0, sy: 0, sw: 1600, sh: 800 };
   const canvasWideFit = createReadbackMockCanvas();
   renderCroppedLabelToCanvas(canvasWideFit, wideCrop, {
@@ -414,11 +539,11 @@ test('renderCroppedLabelToCanvas requests willReadFrequently and scopes getImage
   });
   assert.deepEqual(
     canvasWideFit.calls.find((c) => c.op === 'getImageData')?.args,
-    [150, 0, 900, 1800]
+    [162, 24, 876, 1752]
   );
   assert.deepEqual(
     canvasWideFit.calls.find((c) => c.op === 'putImageData')?.args,
-    [150, 0, 900, 1800]
+    [162, 24, 876, 1752]
   );
 
   // Wide crop auto-rotated 90° in Fit mode with 4 mm margin -> fractional halfW (426.5) floors origin and ceils opposite edge
@@ -437,7 +562,7 @@ test('renderCroppedLabelToCanvas requests willReadFrequently and scopes getImage
     [173, 47, 854, 1706]
   );
 
-  // Non-quarter-turn rotation clamps bounding box to canvas bounds
+  // Non-quarter-turn rotation clamps bounding box to canvas bounds (drawW=768, drawH=1152 -> 45° bbox ~1357.65 px)
   const canvas45 = createReadbackMockCanvas();
   renderCroppedLabelToCanvas(canvas45, portraitCrop, {
     rotationDeg: 45,
@@ -447,7 +572,7 @@ test('renderCroppedLabelToCanvas requests willReadFrequently and scopes getImage
   });
   assert.deepEqual(
     canvas45.calls.find((c) => c.op === 'getImageData')?.args,
-    [0, 0, 1200, 1800]
+    [0, 221, 1200, 1358]
   );
 
   // Original preset skips getImageData/putImageData altogether
