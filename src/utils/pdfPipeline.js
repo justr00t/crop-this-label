@@ -1,9 +1,35 @@
+import { LABEL_DPI } from './labelRenderer.js';
+import { injectPngDpiBlob } from './pngDpi.js';
+
 export const DETECTION_SIZE = 640;
+export const PDF_RENDER_SCALE = LABEL_DPI / 72;
+export const MAX_PDF_CANVAS_EDGE = 4096;
+export const MAX_PDF_CANVAS_PIXELS = 16 * 1024 * 1024; // 16 MP
 export const LETTERBOX_FILL_COLOR = 'rgb(114, 114, 114)';
 export const MODAL_STAGE_MAX_HEIGHT = 520;
 export const MODAL_PREVIEW_MIN_SCALE = 1.5;
 export const MODAL_PREVIEW_MAX_SCALE = 2.0;
 export const MODAL_PAGE_CACHE_LIMIT = 3;
+
+/**
+ * Computes a bounded PDF rasterization scale that targets `desiredScale` (default 300 DPI)
+ * while enforcing MAX_PDF_CANVAS_EDGE (4096 px) and MAX_PDF_CANVAS_PIXELS (16 MP).
+ */
+export function computeBoundedPdfScale(
+  baseWidth,
+  baseHeight,
+  desiredScale = PDF_RENDER_SCALE
+) {
+  if (!baseWidth || !baseHeight || baseWidth <= 0 || baseHeight <= 0) return 1.0;
+  const maxEdgeScale = Math.min(
+    MAX_PDF_CANVAS_EDGE / baseWidth,
+    MAX_PDF_CANVAS_EDGE / baseHeight
+  );
+  const maxPixelScale = Math.sqrt(
+    MAX_PDF_CANVAS_PIXELS / (baseWidth * baseHeight)
+  );
+  return Math.max(0.1, Math.min(desiredScale, maxEdgeScale, maxPixelScale));
+}
 
 /**
  * Computes a PDF render scale whose resulting viewport fits within
@@ -198,21 +224,26 @@ export function extractDetectionImageData(source, targetSize = DETECTION_SIZE) {
 
 /**
  * Encodes a canvas to a Blob via asynchronous canvas.toBlob (no synchronous toDataURL).
+ * Embeds a 300 DPI PNG `pHYs` chunk when `mimeType === 'image/png'`.
  */
-export function canvasToBlob(canvas, mimeType = 'image/jpeg', quality = 0.85) {
-  return new Promise((resolve, reject) => {
+export async function canvasToBlob(canvas, mimeType = 'image/jpeg', quality = 0.85) {
+  const blob = await new Promise((resolve, reject) => {
     canvas.toBlob(
-      (blob) => {
-        if (!blob) {
+      (result) => {
+        if (!result) {
           reject(new Error('Could not generate page preview thumbnail.'));
           return;
         }
-        resolve(blob);
+        resolve(result);
       },
       mimeType,
       quality
     );
   });
+  if (mimeType === 'image/png') {
+    return injectPngDpiBlob(blob, LABEL_DPI);
+  }
+  return blob;
 }
 
 /**

@@ -2,6 +2,7 @@ import {
   FIT_MODES,
   THERMAL_PRESETS,
   applyThermalEnhancementToRegion,
+  configureCanvasSmoothing,
   marginMmToPixels,
   normalizeRotationDeg,
   renderCroppedLabelToCanvas,
@@ -243,6 +244,7 @@ export function drawLabelInSheetSlot(
   );
 
   ctx.save();
+  configureCanvasSmoothing(ctx, { scale: placement.scale, thermalPreset });
   if (typeof ctx.beginPath === 'function' && typeof ctx.rect === 'function' && typeof ctx.clip === 'function') {
     ctx.beginPath();
     ctx.rect(insetSlot.safeX, insetSlot.safeY, insetSlot.safeW, insetSlot.safeH);

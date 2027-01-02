@@ -16,6 +16,36 @@ export const THERMAL_PRESETS = {
 
 export const MARGIN_OPTIONS_MM = [0, 2, 4];
 export const MIN_QUIET_ZONE_MM = 2;
+export const INTEGER_SCALE_SMOOTHING_TOLERANCE = 0.02;
+
+/**
+ * Configures deterministic Canvas 2D image smoothing for sharp thermal barcodes.
+ * Disables smoothing for 1-bit B&W threshold output or when `scale` is within
+ * 0.02 of an integer >= 1. Otherwise enables high-quality resampling.
+ */
+export function configureCanvasSmoothing(
+  ctx,
+  { scale = 1, thermalPreset = THERMAL_PRESETS.ORIGINAL } = {}
+) {
+  if (!ctx) return false;
+
+  const isThreshold = thermalPreset === THERMAL_PRESETS.THRESHOLD;
+  const numericScale = Number(scale);
+  const nearestInt = Math.round(numericScale);
+  const isNearIntegerScale =
+    Number.isFinite(numericScale) &&
+    nearestInt >= 1 &&
+    Math.abs(numericScale - nearestInt) <= INTEGER_SCALE_SMOOTHING_TOLERANCE + 1e-9;
+
+  if (isThreshold || isNearIntegerScale) {
+    ctx.imageSmoothingEnabled = false;
+    return false;
+  }
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  return true;
+}
 
 const IS_LITTLE_ENDIAN = (() => {
   const buffer = new ArrayBuffer(4);
@@ -458,6 +488,7 @@ export function renderCroppedLabelToCanvas(
   ctx.fillRect(0, 0, layout.canvasWidth, layout.canvasHeight);
 
   ctx.save();
+  configureCanvasSmoothing(ctx, { scale: layout.scale, thermalPreset });
   ctx.translate(layout.canvasWidth / 2, layout.canvasHeight / 2);
   if (layout.totalRotation !== 0) {
     ctx.rotate((layout.totalRotation * Math.PI) / 180);
